@@ -3,6 +3,7 @@ import { h, formatDate, formatDue, toLocalInput, autoGrow } from "./dom";
 import { Store, REFRESH_INTERVAL_MS } from "./store";
 import { loadSettings, saveSettings, isConfigured, type Settings } from "./settings";
 import { Api } from "./api";
+import { renderMarkdown } from "./markdown";
 import { NOTE_COLORS, cssColor, type Note, type TodoItem } from "./types";
 
 const app = document.getElementById("app")!;
@@ -568,8 +569,32 @@ function editDue(note: Note, item: TodoItem, rerender: () => void) {
 }
 
 function editAttachment(note: Note, item: TodoItem, rerender: () => void) {
-  const ta = h("textarea", { class: "attachment", rows: 10, value: item.textAttachment });
-  dialog(`Attachment — ${item.text || "item"}`, ta, [
+  const ta = h("textarea", {
+    class: "attachment",
+    rows: 10,
+    value: item.textAttachment,
+    placeholder: "Markdown works here: **bold**, # Heading, - list, - [ ] task, [link](https://…)",
+  });
+  const preview = h("div", { class: "attachment md" });
+  const editTab = h("button", { class: "ghost", type: "button" }, "Edit");
+  const previewTab = h("button", { class: "ghost", type: "button" }, "Preview");
+  const show = (mode: "edit" | "preview") => {
+    const editing = mode === "edit";
+    if (!editing) {
+      preview.innerHTML = ta.value.trim()
+        ? renderMarkdown(ta.value)
+        : '<p class="muted">Nothing here yet.</p>';
+    }
+    ta.hidden = !editing;
+    preview.hidden = editing;
+    editTab.classList.toggle("on", editing);
+    previewTab.classList.toggle("on", !editing);
+    if (editing) requestAnimationFrame(() => ta.focus());
+  };
+  editTab.onclick = () => show("edit");
+  previewTab.onclick = () => show("preview");
+  const content = h("div", {}, h("div", { class: "md-tabs" }, editTab, previewTab), ta, preview);
+  dialog(`Attachment — ${item.text || "item"}`, content, [
     {
       label: "Remove",
       cls: "danger",
@@ -588,7 +613,8 @@ function editAttachment(note: Note, item: TodoItem, rerender: () => void) {
       },
     },
   ]);
-  requestAnimationFrame(() => ta.focus());
+  // Open on the formatted view when there is something to read.
+  show(item.textAttachment.trim() ? "preview" : "edit");
 }
 
 function openSettings() {
