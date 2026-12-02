@@ -167,6 +167,8 @@ export class Api {
     try {
       await this.request("DELETE", q);
     } catch (primary) {
+      // No connection: report it as such (the outbox retries), don't try the fallback.
+      if (primary instanceof TypeError) throw primary;
       try {
         await this.request("PATCH", q, { deleted_at_utc: new Date().toISOString() }, "return=representation");
       } catch (soft) {
@@ -181,7 +183,12 @@ export class Api {
     await this.request("DELETE", `note_order?note_id=eq.${id}`);
     const res = await this.request("DELETE", `notes?id=eq.${id}`, undefined, "return=representation");
     const body = (await res.text()).trim();
-    if (!body || body === "[]") throw new Error("Note delete affected 0 rows.");
+    if (!body || body === "[]") {
+      // Zero rows: fine if it's already gone (another device, or a retry after a
+      // dropped connection); a real failure if the row is still there.
+      const still = await this.getJson(`notes?select=id&id=eq.${id}`);
+      if (still.length) throw new Error("Note delete affected 0 rows.");
+    }
   }
 
   /** Mirrors TryUpsertNoteOrderToSupabaseAsync (row id == note id). */

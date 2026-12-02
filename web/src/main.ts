@@ -5,6 +5,7 @@ import { loadSettings, saveSettings, isConfigured, type Settings } from "./setti
 import { Api } from "./api";
 import { renderMarkdown } from "./markdown";
 import { touchReorder } from "./touchdrag";
+import { notesFromJson, notesToJson } from "./cache";
 import { NOTE_COLORS, cssColor, type Note, type TodoItem } from "./types";
 
 const app = document.getElementById("app")!;
@@ -41,18 +42,26 @@ function renderStatus() {
     return;
   }
   const s = store.syncState;
+  const waiting = store.pendingCount;
   statusEl.className = `status ${s}`;
-  statusEl.title = store.lastError || "";
+  statusEl.title =
+    s === "offline"
+      ? "No connection. Changes are saved on this device and sent when you're back online."
+      : store.lastError || "";
   statusEl.textContent =
     s === "loading"
       ? "Loading…"
       : s === "saving"
         ? "Saving…"
-        : s === "error"
-          ? "Sync error"
-          : store.lastSynced
-            ? `Synced ${formatDate(store.lastSynced)}`
-            : "";
+        : s === "offline"
+          ? waiting
+            ? `Offline · ${waiting} change${waiting === 1 ? "" : "s"} waiting`
+            : "Offline"
+          : s === "error"
+            ? "Sync error"
+            : store.lastSynced
+              ? `Synced ${formatDate(store.lastSynced)}`
+              : "";
 }
 
 const header = h(
@@ -66,8 +75,43 @@ const header = h(
 );
 
 const body = h("main", { class: "layout" });
+const toastHost = h("div", { class: "toast-host" });
 const trayEl = h("div", { class: "alarm-tray" });
-app.append(header, body, trayEl);
+app.append(header, body, h("div", { class: "bottom-stack" }, toastHost, trayEl));
+
+// ---------- undo bar ----------
+
+const UNDO_MS = 7000;
+let toastTimer = 0;
+
+/** Shows "message · Undo" at the bottom for a few seconds. A newer toast replaces it (its delete stands). */
+function showUndo(message: string, undo: () => void) {
+  clearTimeout(toastTimer);
+  const close = () => {
+    clearTimeout(toastTimer);
+    toastHost.replaceChildren();
+  };
+  toastHost.replaceChildren(
+    h(
+      "div",
+      { class: "toast", role: "status" },
+      h("span", {}, message),
+      h(
+        "button",
+        {
+          class: "toast-undo",
+          onclick: () => {
+            close();
+            undo();
+          },
+        },
+        "Undo",
+      ),
+      h("button", { class: "ghost toast-close", title: "Dismiss", onclick: close }, "✕"),
+    ),
+  );
+  toastTimer = window.setTimeout(close, UNDO_MS);
+}
 
 // ---------- render ----------
 
@@ -90,15 +134,11 @@ function render() {
 let sidebarEl: HTMLElement | null = null;
 let updateFooter: (() => void) | null = null;
 
-/** Cheap refresh after every edit: status, sidebar cards and note footer — never the field being typed in. */
+/** Cheap refresh after every edit: status, note cards and note footer — never the field being typed in. */
 function refreshChrome() {
   renderStatus();
   if (!store || !sidebarEl?.isConnected) return;
-  const scroll = sidebarEl.scrollTop;
-  const fresh = renderList(currentNoteId());
-  sidebarEl.replaceWith(fresh);
-  fresh.scrollTop = scroll;
-  sidebarEl = fresh;
+  refreshList();
   updateFooter?.();
 }
 
@@ -124,21 +164,139 @@ function emptyDetail() {
   );
 }
 
+// ---------- search ----------
+
+let searchQuery = "";
+
+/** Lower-cased words of the search box; every word must appear somewhere in a note. */
+function searchWords(): string[] {
+  return searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+const itemHaystack = (i: TodoItem) => `${i.text}\n${i.textAttachment}`.toLowerCase();
+
+function noteMatches(note: Note, words: string[]) {
+  const all = `${note.title}\n${note.items.map(itemHaystack).join("\n")}`.toLowerCase();
+  return words.every((w) => all.includes(w));
+}
+
+function itemMatches(item: TodoItem, words: string[]) {
+  const text = itemHaystack(item);
+  return words.length > 0 && words.some((w) => text.includes(w));
+}
+
+/** The first item that matches, shown under the card so you can see why the note matched. */
+function matchSnippet(note: Note, words: string[]): string | null {
+  if (words.every((w) => note.title.toLowerCase().includes(w))) return null;
+  const hit = note.items.find((i) => itemMatches(i, words));
+  if (!hit) return null;
+  const inText = words.some((w) => hit.text.toLowerCase().includes(w));
+  return inText ? hit.text : `${hit.text || "item"} · 📎 ${hit.textAttachment.replace(/\s+/g, " ").slice(0, 80)}`;
+}
+
+const searchInput = h("input", {
+  class: "search",
+  type: "search",
+  placeholder: "Search notes…",
+  enterkeyhint: "search",
+  "aria-label": "Search notes",
+  oninput: () => {
+    searchQuery = searchInput.value;
+    refreshList();
+    highlightOpenNote();
+  },
+  onkeydown: (e: KeyboardEvent) => {
+    if (e.key === "Escape" && searchInput.value) {
+      e.preventDefault();
+      searchInput.value = "";
+      searchInput.dispatchEvent(new Event("input"));
+    }
+  },
+});
+
+/** Marks the open note's items that match the search, without re-rendering anything. */
+function highlightOpenNote() {
+  const note = store && currentNoteId() ? store.getNote(currentNoteId()!) : undefined;
+  if (!note) return;
+  const words = searchWords();
+  for (const item of note.items) {
+    document.querySelector(`.item[data-id="${item.id}"]`)?.classList.toggle("match", itemMatches(item, words));
+  }
+}
+
 // ---------- notes list ----------
 
 let dragNoteIndex = -1;
+let listHost: HTMLElement | null = null;
 
 function renderList(activeId: string | null) {
   const s = store!;
+  listHost = h("div", { class: "note-list-host" });
+  fillList(listHost, activeId);
+  return h(
+    "section",
+    { class: "sidebar" },
+    h(
+      "div",
+      { class: "sidebar-actions" },
+      h(
+        "button",
+        {
+          class: "primary",
+          onclick: () => {
+            if (searchInput.value) {
+              searchInput.value = "";
+              searchQuery = "";
+            }
+            const n = s.createNote();
+            openNote(n.id);
+            const t = document.querySelector<HTMLInputElement>(".note-title");
+            t?.focus();
+            t?.select();
+          },
+        },
+        "+ New Note",
+      ),
+      s.notes.length || searchQuery ? searchInput : null,
+    ),
+    listHost,
+  );
+}
+
+/** Rebuilds just the cards, leaving the search box (and its focus) alone. */
+function refreshList() {
+  if (!listHost?.isConnected || !sidebarEl) return;
+  const scroll = sidebarEl.scrollTop;
+  fillList(listHost, currentNoteId());
+  sidebarEl.scrollTop = scroll;
+}
+
+function fillList(host: HTMLElement, activeId: string | null) {
+  const s = store!;
+  const words = searchWords();
+  const searching = words.length > 0;
+  const shown = searching ? s.notes.filter((n) => noteMatches(n, words)) : s.notes;
+
+  if (!s.notes.length) {
+    host.replaceChildren(h("p", { class: "muted pad" }, "No notes yet."));
+    return;
+  }
+  if (searching && !shown.length) {
+    host.replaceChildren(h("p", { class: "muted pad" }, `No notes match “${searchQuery.trim()}”.`));
+    return;
+  }
+
   const list = h("ul", { class: "note-list" });
-  s.notes.forEach((note, index) => {
+  shown.forEach((note, index) => {
     const open = note.items.filter((i) => !i.isCompleted && !i.isHeading).length;
     const total = note.items.filter((i) => !i.isHeading).length;
+    const snippet = searching ? matchSnippet(note, words) : null;
     const li = h(
       "li",
       {
+        // Reordering is off while searching: positions in a filtered list aren't real positions.
         class: `note-card${note.id === activeId ? " active" : ""}`,
-        draggable: "true",
+        draggable: searching ? "false" : "true",
         tabindex: "0",
         onclick: () => openNote(note.id),
         onkeydown: (e: KeyboardEvent) => {
@@ -153,11 +311,12 @@ function renderList(activeId: string | null) {
         },
         ondrop: (e: DragEvent) => {
           e.preventDefault();
-          if (dragNoteIndex >= 0) void s.moveNote(dragNoteIndex, index).then(render);
+          if (dragNoteIndex >= 0 && !searching) void s.moveNote(dragNoteIndex, index).then(render);
           dragNoteIndex = -1;
         },
       },
       h("div", { class: "note-card-title" }, note.isPinned ? "📌 " : "", note.title || "Untitled"),
+      snippet ? h("div", { class: "note-card-snippet" }, "↳ ", snippet) : null,
       h(
         "div",
         { class: "note-card-meta" },
@@ -167,36 +326,21 @@ function renderList(activeId: string | null) {
       ),
     );
     li.style.setProperty("--note", cssColor(note.color));
-    // Touch screens: drag this handle to reorder (mouse users drag the whole card).
-    const grip = h("span", { class: "note-handle", title: "Drag to reorder", "aria-hidden": "true" }, "⋮⋮");
-    touchReorder(grip, (from, to) => void s.moveNote(from, to).then(render));
-    li.append(grip);
+    if (!searching) {
+      // Touch screens: drag this handle to reorder (mouse users drag the whole card).
+      const grip = h("span", { class: "note-handle", title: "Drag to reorder", "aria-hidden": "true" }, "⋮⋮");
+      touchReorder(grip, (from, to) => void s.moveNote(from, to).then(render));
+      li.append(grip);
+    }
     list.append(li);
   });
 
-  return h(
-    "section",
-    { class: "sidebar" },
-    h(
-      "div",
-      { class: "sidebar-actions" },
-      h(
-        "button",
-        {
-          class: "primary",
-          onclick: () => {
-            const n = s.createNote();
-            openNote(n.id);
-            const t = document.querySelector<HTMLInputElement>(".note-title");
-            t?.focus();
-            t?.select();
-          },
-        },
-        "+ New Note",
-      ),
-    ),
-    s.notes.length ? list : h("p", { class: "muted pad" }, "No notes yet."),
-  );
+  const children: Node[] = [];
+  if (searching) {
+    children.push(h("p", { class: "muted small search-count" }, `${shown.length} of ${s.notes.length} notes`));
+  }
+  children.push(list);
+  host.replaceChildren(...children);
 }
 
 // ---------- note detail ----------
@@ -226,12 +370,13 @@ function renderNote(note: Note) {
     },
   });
 
+  const isCustom = !NOTE_COLORS.some((c) => c.value.toUpperCase() === note.color.toUpperCase());
   const colorMenu = h(
     "div",
     { class: "color-menu", hidden: true },
     ...NOTE_COLORS.map((c) =>
       h("button", {
-        class: `swatch${c.value === note.color ? " selected" : ""}`,
+        class: `swatch${c.value.toUpperCase() === note.color.toUpperCase() ? " selected" : ""}`,
         title: c.name,
         style: { background: cssColor(c.value) },
         onclick: () => {
@@ -240,6 +385,16 @@ function renderNote(note: Note) {
           render();
         },
       }),
+    ),
+    h(
+      "button",
+      {
+        class: `swatch custom${isCustom ? " selected" : ""}`,
+        title: isCustom ? `Custom color (${note.color})` : "Custom color…",
+        style: isCustom ? { background: cssColor(note.color) } : {},
+        onclick: () => pickCustomColor(note),
+      },
+      isCustom ? "" : "+",
     ),
   );
 
@@ -262,11 +417,13 @@ function renderNote(note: Note) {
     "button",
     {
       class: "link",
-      onclick: async () => {
-        const completed = note.items.filter((i) => i.isCompleted);
-        if (!confirm(`Remove ${completed.length} completed item(s)?`)) return;
-        for (const it of completed) await s.deleteItem(note, it);
+      onclick: () => {
+        const removed = s.deleteItems(note, note.items.filter((i) => i.isCompleted));
         rerenderItems();
+        showUndo(`Cleared ${removed.length} completed item${removed.length === 1 ? "" : "s"}`, () => {
+          s.restoreItems(note, removed);
+          if (currentNoteId() === note.id) render();
+        });
       },
     },
     "Clear completed",
@@ -321,11 +478,13 @@ function renderNote(note: Note) {
           {
             class: "ghost danger",
             title: "Delete note",
-            onclick: async () => {
-              if (!confirm(`Delete "${note.title}" and all its items? This also removes it from your other devices.`))
-                return;
-              if (await s.deleteNote(note)) openNote(null);
-              else alert(`Couldn't delete the note: ${s.lastError}`);
+            onclick: () => {
+              const at = s.deleteNote(note);
+              openNote(null);
+              showUndo(`Deleted “${note.title || "Untitled"}”`, () => {
+                s.restoreNote(note, at);
+                openNote(note.id);
+              });
             },
           },
           "🗑",
@@ -400,6 +559,7 @@ function renderItem(note: Note, item: TodoItem, index: number, rerender: (focusI
         item.isCompleted && "done",
         item.isHeading && "heading",
         item.isImportant && "important",
+        itemMatches(item, searchWords()) && "match",
       ]
         .filter(Boolean)
         .join(" "),
@@ -494,13 +654,13 @@ function renderItem(note: Note, item: TodoItem, index: number, rerender: (focusI
         {
           class: "ghost danger",
           title: "Delete item",
-          onclick: async () => {
-            row.classList.add("removing");
-            if (await s.deleteItem(note, item)) rerender();
-            else {
-              row.classList.remove("removing");
-              alert(`Couldn't delete the item: ${s.lastError}`);
-            }
+          onclick: () => {
+            const removed = s.deleteItems(note, [item]);
+            rerender();
+            showUndo(`Deleted “${(item.text || "item").slice(0, 40)}”`, () => {
+              s.restoreItems(note, removed);
+              if (currentNoteId() === note.id) render();
+            });
           },
         },
         "✕",
@@ -517,11 +677,17 @@ function renderItem(note: Note, item: TodoItem, index: number, rerender: (focusI
 
 // ---------- dialogs ----------
 
-function dialog(titleText: string, content: Node, actions: { label: string; cls?: string; run: () => boolean | void | Promise<boolean | void> }[]) {
+function dialog(
+  titleText: string,
+  content: Node,
+  actions: { label: string; cls?: string; run: () => boolean | void | Promise<boolean | void> }[],
+  onClose?: () => void,
+) {
   const dlg = h("dialog", { class: "dlg" });
   const close = () => {
     dlg.close();
-    dlg.remove();
+    dlg.remove(); // removed at once, so a "close" event listener would never run — use onClose
+    onClose?.();
   };
   dlg.append(
     h("h2", {}, titleText),
@@ -577,6 +743,76 @@ function editDue(note: Note, item: TodoItem, rerender: () => void) {
       },
     },
   ]);
+}
+
+/** "#RGB", "#RRGGBB" or "#AARRGGBB" (with or without #) → "#RRGGBB", or null. Alpha is ignored, like the desktop picker. */
+function parseHex(input: string): string | null {
+  let hex = input.trim().replace(/^#/, "");
+  if (/^[0-9a-f]{3}$/i.test(hex)) hex = [...hex].map((c) => c + c).join("");
+  if (/^[0-9a-f]{8}$/i.test(hex)) hex = hex.slice(2);
+  return /^[0-9a-f]{6}$/i.test(hex) ? `#${hex.toUpperCase()}` : null;
+}
+
+/** Same as the desktop "Custom..." color: any opaque color, stored as #FFRRGGBB. */
+function pickCustomColor(note: Note) {
+  const noteEl = document.querySelector<HTMLElement>(".note");
+  const original = cssColor(note.color);
+  const start = parseHex(note.color) ?? "#FFE680";
+
+  const picker = h("input", { type: "color", class: "color-input", value: start.toLowerCase() });
+  const hexInput = h("input", {
+    class: "hex-input",
+    value: start,
+    maxlength: 9,
+    spellcheck: false,
+    autocapitalize: "characters",
+    "aria-label": "Hex color",
+  });
+  const sample = h("div", { class: "color-sample" }, h("strong", {}, "Sample item"), h("span", {}, "How your note will look"));
+  let current = start;
+  const show = (rgb: string, from: "picker" | "hex" | "init") => {
+    current = rgb;
+    if (from !== "picker") picker.value = rgb.toLowerCase();
+    if (from !== "hex") hexInput.value = rgb;
+    sample.style.background = rgb;
+    if (noteEl) noteEl.style.background = rgb; // live preview on the open note
+    hexInput.classList.remove("invalid");
+  };
+  picker.addEventListener("input", () => show(picker.value.toUpperCase(), "picker"));
+  hexInput.addEventListener("input", () => {
+    const rgb = parseHex(hexInput.value);
+    if (rgb) show(rgb, "hex");
+    else hexInput.classList.add("invalid");
+  });
+  show(start, "init");
+
+  let applied = false;
+  dialog(
+    "Custom color",
+    h(
+      "div",
+      { class: "form" },
+      h("div", { class: "color-row" }, picker, h("label", { class: "field" }, "Hex", hexInput)),
+      sample,
+    ),
+    [
+      { label: "Cancel", run: () => {} },
+      {
+        label: "Apply",
+        cls: "primary",
+        run: () => {
+          applied = true;
+          note.color = `#FF${current.slice(1)}`;
+          store!.touch(note);
+          render();
+        },
+      },
+    ],
+    // Cancel or Escape puts the note's color back.
+    () => {
+      if (!applied && noteEl) noteEl.style.background = original;
+    },
+  );
 }
 
 function editAttachment(note: Note, item: TodoItem, rerender: () => void) {
@@ -657,6 +893,7 @@ function openSettings() {
       "Use the same URL and key as in the desktop app's Settings. They're stored only in this browser.",
     ),
     notifyBtn,
+    store ? backupSection() : null,
     msg,
   );
 
@@ -684,6 +921,93 @@ function openSettings() {
       },
     },
   ]);
+}
+
+// ---------- backup ----------
+
+const BACKUP_FORMAT = "easy2do-backup";
+
+function downloadBackup() {
+  const s = store!;
+  const data = {
+    format: BACKUP_FORMAT,
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    noteCount: s.notes.length,
+    notes: notesToJson(s.notes),
+  };
+  const stamp = new Date().toISOString().slice(0, 10);
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const a = h("a", { href: URL.createObjectURL(blob), download: `easy2do-backup-${stamp}.json` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+}
+
+async function restoreBackup(file: File): Promise<string> {
+  let parsed: { format?: string; exportedAt?: string; notes?: unknown };
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch {
+    return "That file isn't a valid backup (it isn't JSON).";
+  }
+  if (parsed?.format !== BACKUP_FORMAT) return "That file isn't an Easy2Do backup.";
+  let notes: Note[];
+  try {
+    notes = notesFromJson(parsed.notes);
+  } catch (e) {
+    return `That backup can't be read: ${(e as Error).message}`;
+  }
+  if (!notes.length) return "That backup has no notes in it.";
+
+  const s = store!;
+  const replacing = notes.filter((n) => s.getNote(n.id)).length;
+  const when = parsed.exportedAt ? new Date(parsed.exportedAt).toLocaleString() : "an unknown date";
+  const ok = confirm(
+    `Restore ${notes.length} note${notes.length === 1 ? "" : "s"} from the backup made ${when}?\n\n` +
+      (replacing
+        ? `${replacing} note${replacing === 1 ? "" : "s"} you already have will be replaced by the backup copy. `
+        : "") +
+      "Notes that aren't in the backup are left alone. The restored notes sync to your other devices.",
+  );
+  if (!ok) return "Restore cancelled.";
+  const { added, replaced } = s.importNotes(notes);
+  render();
+  return `Restored: ${added} added, ${replaced} replaced.`;
+}
+
+function backupSection() {
+  const status = h("p", { class: "muted small" });
+  const file = h("input", {
+    type: "file",
+    accept: ".json,application/json",
+    hidden: true,
+    onchange: async () => {
+      const f = file.files?.[0];
+      if (!f) return;
+      status.textContent = await restoreBackup(f);
+      file.value = "";
+    },
+  });
+  return h(
+    "div",
+    { class: "backup" },
+    h("h3", {}, "Backup"),
+    h(
+      "p",
+      { class: "muted small" },
+      "Download a copy of all your notes as a file, or restore notes from one.",
+    ),
+    h(
+      "div",
+      { class: "backup-actions" },
+      h("button", { type: "button", onclick: downloadBackup }, "Download backup"),
+      h("button", { type: "button", onclick: () => file.click() }, "Restore from backup…"),
+    ),
+    file,
+    status,
+  );
 }
 
 // ---------- alarms (mirrors AlarmService rules) ----------
@@ -786,13 +1110,25 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) void store.flushAll();
   else if (!editingNow()) void store.refresh().then((c) => c && render());
 });
+// Edits are already saved on this device, so leaving never loses them; just try to send them now.
 window.addEventListener("pagehide", () => void store?.flushAll());
-window.addEventListener("beforeunload", (e) => {
-  if (store?.hasPendingWork) {
-    void store.flushAll();
-    e.preventDefault();
+// Back online: send what's waiting, then pull.
+window.addEventListener("online", () => {
+  if (store) void store.refresh(true).then((c) => (c && !editingNow() ? render() : renderStatus()));
+});
+window.addEventListener("offline", () => {
+  if (store && store.syncState !== "saving") {
+    store.syncState = "offline";
+    renderStatus();
   }
 });
+
+// Keeps the app itself on the device so it opens without a connection (production builds only).
+if ("serviceWorker" in navigator && import.meta.env.PROD) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("[Easy2Do] service worker", e));
+  });
+}
 
 if (isConfigured(settings)) void connect();
 else render();

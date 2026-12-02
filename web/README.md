@@ -8,14 +8,19 @@ No framework, no backend: plain TypeScript built with Vite into static files.
 
 ## Features
 
-- Notes list (drag to reorder) and note editor side by side; one at a time on phones
+- Notes list (drag to reorder, with large touch handles on phones) and note editor side by side; one at a time on phones
+- Search across note titles, items and attachments
 - Title, color (same palette as desktop), pin, duplicate, delete
 - Items: check off, edit inline, Enter for a new item below, drag to reorder
-- Heading, important, due date, and text attachment per item
+- Heading, important, due date, and text attachment (rendered as markdown) per item
+- Undo bar after deleting an item, clearing completed items, or deleting a note
 - Due-date alarms in the page, with Snooze 10m / Dismiss (same rules as the desktop AlarmService),
   plus optional browser notifications
 - Pulls changes from other devices every 30 seconds and when the tab regains focus
 - Installable to a phone's home screen
+- Works offline: a service worker (`public/sw.js`) keeps the app's files, the notes are kept in
+  `localStorage`, and edits queue in an outbox that is sent when the connection returns
+- Backup: Settings → Download backup / Restore from backup (a JSON file of all notes)
 
 ## Run locally
 
@@ -50,6 +55,6 @@ the Supabase project gets Auth + row-level security.
   when the remote `modified_date` is newer than its local copy.
 - Item deletes are a hard `DELETE`, falling back to setting `deleted_at_utc`, then the
   note is re-saved — the same order as the desktop fix for deleted items coming back.
-- Saves and deletes for the same note run one at a time, so a slow save can't
-  re-insert an item that was just deleted.
+- Every change goes into an outbox (`src/cache.ts`) that is sent in one run at a time,
+  deletes before saves, so a slow or retried save can't re-insert an item that was just deleted.
 - Colors stay in Avalonia's `#AARRGGBB` form; desktop window geometry is round-tripped untouched.
