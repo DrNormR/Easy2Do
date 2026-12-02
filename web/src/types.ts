@@ -51,6 +51,18 @@ export const NOTE_COLORS: { name: string; value: string }[] = [
 
 export const DEFAULT_COLOR = "#FFFFE680";
 
+/**
+ * A random color for a new note, from the same set the desktop app picks from
+ * (MainViewModel.NoteColors: every palette color except White). Skips `avoid`,
+ * normally the color of the note it will sit next to, so new notes don't match.
+ */
+export function randomNoteColor(avoid?: string): string {
+  const choices = NOTE_COLORS.map((c) => c.value).filter(
+    (v) => v !== "#FFFFFFFF" && v.toUpperCase() !== avoid?.toUpperCase(),
+  );
+  return choices[Math.floor(Math.random() * choices.length)];
+}
+
 /** #AARRGGBB (Avalonia) → #RRGGBBAA (CSS). Also accepts #RRGGBB. */
 export function cssColor(argb: string): string {
   const hex = (argb || "").trim().replace(/^#/, "");

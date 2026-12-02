@@ -1,6 +1,6 @@
 import { Api } from "./api";
 import type { Note, TodoItem } from "./types";
-import { DEFAULT_COLOR } from "./types";
+import { randomNoteColor } from "./types";
 import type { Settings } from "./settings";
 
 const SAVE_DELAY_MS = 700;
@@ -183,7 +183,7 @@ export class Store {
     const note: Note = {
       id: crypto.randomUUID(),
       title: "New Note",
-      color: DEFAULT_COLOR,
+      color: randomNoteColor(this.notes[0]?.color),
       createdDate: now,
       modifiedDate: now,
       isPinned: false,
