@@ -39,7 +39,8 @@ export function touchReorder(handle: HTMLElement, onMove: (from: number, to: num
       const b = r.getBoundingClientRect();
       return b.top + b.height / 2 + startScroll;
     });
-    const step = row.getBoundingClientRect().height + parseFloat(getComputedStyle(list).rowGap || "0");
+    // rowGap is "normal" (NaN) on lists that aren't flex/grid, which would make every shift invalid.
+    const step = row.getBoundingClientRect().height + (parseFloat(getComputedStyle(list).rowGap) || 0);
 
     let lastY = down.clientY;
     let to = from;
