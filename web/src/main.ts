@@ -4,6 +4,7 @@ import { Store, REFRESH_INTERVAL_MS } from "./store";
 import { loadSettings, saveSettings, isConfigured, type Settings } from "./settings";
 import { Api } from "./api";
 import { renderMarkdown } from "./markdown";
+import { touchReorder } from "./touchdrag";
 import { NOTE_COLORS, cssColor, type Note, type TodoItem } from "./types";
 
 const app = document.getElementById("app")!;
@@ -166,6 +167,10 @@ function renderList(activeId: string | null) {
       ),
     );
     li.style.setProperty("--note", cssColor(note.color));
+    // Touch screens: drag this handle to reorder (mouse users drag the whole card).
+    const grip = h("span", { class: "note-handle", title: "Drag to reorder", "aria-hidden": "true" }, "⋮⋮");
+    touchReorder(grip, (from, to) => void s.moveNote(from, to).then(render));
+    li.append(grip);
     list.append(li);
   });
 
@@ -372,6 +377,21 @@ function renderItem(note: Note, item: TodoItem, index: number, rerender: (focusI
   const overdue =
     item.dueDate && !item.isCompleted && item.dueDate.getTime() <= Date.now() && !item.isAlarmDismissed;
 
+  const itemHandle = h("span", {
+    class: "handle",
+    title: "Drag to reorder",
+    draggable: "true",
+    ondragstart: (e: DragEvent) => {
+      dragItemIndex = index;
+      e.dataTransfer?.setData("text/plain", item.id);
+      e.dataTransfer?.setDragImage(row, 10, 10);
+    },
+  }, "⋮⋮");
+  touchReorder(itemHandle, (from, to) => {
+    s.moveItem(note, from, to);
+    rerender();
+  });
+
   const row = h(
     "li",
     {
@@ -396,16 +416,7 @@ function renderItem(note: Note, item: TodoItem, index: number, rerender: (focusI
         dragItemIndex = -1;
       },
     },
-    h("span", {
-      class: "handle",
-      title: "Drag to reorder",
-      draggable: "true",
-      ondragstart: (e: DragEvent) => {
-        dragItemIndex = index;
-        e.dataTransfer?.setData("text/plain", item.id);
-        e.dataTransfer?.setDragImage(row, 10, 10);
-      },
-    }, "⋮⋮"),
+    itemHandle,
     item.isHeading
       ? h("span", { class: "check-spacer" })
       : h("input", {

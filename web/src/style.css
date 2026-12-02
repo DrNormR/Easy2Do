@@ -99,6 +99,8 @@ button.link { background: none; border: none; padding: 0; color: inherit; text-d
   border: 2px solid transparent;
 }
 .note-card.active { border-color: rgba(0, 0, 0, 0.45); }
+.note-card { position: relative; }
+.note-handle { display: none; }
 .note-card-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .note-card-meta { font-size: 12px; opacity: 0.7; margin-top: 2px; }
 
@@ -251,6 +253,29 @@ textarea.attachment { font-family: ui-monospace, "Cascadia Mono", Consolas, mono
 }
 .alarm > div { flex: 1; min-width: 0; }
 
+/* ---- drag to reorder ---- */
+.dragging { position: relative; z-index: 5; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); background: var(--note, rgba(255, 255, 255, 0.6)); }
+.item.dragging { background: rgba(255, 255, 255, 0.75); }
+.reordering > li:not(.dragging) { transition: transform 0.15s ease; }
+
+/* Touch screens: handles always visible and big enough for a finger. */
+@media (pointer: coarse) {
+  .handle, .note-handle {
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    letter-spacing: -3px;
+    font-size: 18px;
+    opacity: 0.5;
+    display: grid;
+    place-items: center;
+  }
+  .handle { width: 32px; min-height: 40px; padding: 0; margin-left: -4px; flex-shrink: 0; }
+  .note-handle { position: absolute; top: 0; right: 0; bottom: 0; width: 48px; }
+  .note-card { padding-right: 52px; }
+}
+
 /* ---- phones ---- */
 @media (max-width: 720px) {
   .layout { grid-template-columns: 1fr; }
@@ -260,7 +285,6 @@ textarea.attachment { font-family: ui-monospace, "Cascadia Mono", Consolas, mono
   .detail { padding: 0; }
   .note { border-radius: 0; min-height: 100%; box-shadow: none; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
   .note-toolbar .back { display: inline-block; }
-  .handle { display: none; }
   .item .more { display: inline-block; padding: 4px 8px; }
   .item-actions { display: none; opacity: 1; }
   .item.open { flex-wrap: wrap; }
