@@ -103,7 +103,15 @@ export class Store {
 
     let remote: Note[];
     try {
-      remote = await this.api.fetchAll();
+      // Ask for ids and dates first; download the notes only if something differs.
+      const index = await this.api.fetchIndex();
+      const same =
+        index.length === this.notes.length &&
+        index.every((r, i) => {
+          const local = this.notes[i];
+          return local.id === r.id && r.modifiedDate.getTime() <= local.modifiedDate.getTime();
+        });
+      remote = same ? this.notes : await this.api.fetchAll();
     } catch (e) {
       this.setProblem(e);
       return false;

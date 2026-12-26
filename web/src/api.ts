@@ -17,6 +17,24 @@ export function parseDate(value: unknown): Date | null {
 const num = (v: unknown, fallback: number) => (typeof v === "number" && isFinite(v) ? v : fallback);
 const str = (v: unknown, fallback = "") => (typeof v === "string" ? v : v == null ? fallback : String(v));
 
+export interface NoteStamp {
+  id: string;
+  modifiedDate: Date;
+}
+
+/** Follows the order rows; notes without one go last, newest first. */
+function inListOrder<T extends NoteStamp>(byId: Map<string, T>, orderRows: Row[]): T[] {
+  const ordered = new Set<T>();
+  for (const r of orderRows) {
+    const n = byId.get(str(r.note_id));
+    if (n) ordered.add(n);
+  }
+  const rest = [...byId.values()]
+    .filter((n) => !ordered.has(n))
+    .sort((a, b) => b.modifiedDate.getTime() - a.modifiedDate.getTime());
+  return [...ordered, ...rest];
+}
+
 export class Api {
   constructor(private settings: Settings) {}
 
@@ -100,16 +118,24 @@ export class Api {
       });
     }
 
-    const ordered: Note[] = [];
-    for (const r of orderRows) {
-      const n = byId.get(str(r.note_id));
-      if (n && !ordered.includes(n)) ordered.push(n);
+    return inListOrder(byId, orderRows);
+  }
+
+  /**
+   * Just the ids and dates of every note, in list order: a tiny request that tells
+   * whether fetchAll() is worth making. Every client bumps modified_date on every edit.
+   */
+  async fetchIndex(): Promise<NoteStamp[]> {
+    const [noteRows, orderRows] = await Promise.all([
+      this.getJson("notes?select=id,modified_date"),
+      this.getJson("note_order?select=note_id&order=sort_order.asc"),
+    ]);
+    const byId = new Map<string, NoteStamp>();
+    for (const r of noteRows) {
+      const id = str(r.id);
+      if (id && !byId.has(id)) byId.set(id, { id, modifiedDate: parseDate(r.modified_date) ?? new Date() });
     }
-    // Notes with no order row go last, newest first.
-    const rest = [...byId.values()]
-      .filter((n) => !ordered.includes(n))
-      .sort((a, b) => b.modifiedDate.getTime() - a.modifiedDate.getTime());
-    return [...ordered, ...rest];
+    return inListOrder(byId, orderRows);
   }
 
   /** Mirrors TryUpsertNoteToSupabaseAsync + TryUpsertNoteItemsToSupabaseAsync. */

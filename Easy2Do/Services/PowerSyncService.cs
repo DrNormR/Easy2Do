@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
 using System.Net.Http;
 using System.Linq;
 using System.Text.Json;
@@ -25,7 +26,7 @@ public sealed class PowerSyncService
     private Task? _refreshLoopTask;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(30);
-    private static readonly HttpClient HttpClient = new();
+    private static readonly HttpClient HttpClient = CreateHttpClient();
 
     public event Action? DataRefreshed;
 
@@ -121,6 +122,13 @@ public sealed class PowerSyncService
 
             if (App.MainViewModel != null)
                 await App.MainViewModel.FlushAllPendingSavesAsync();
+
+            // Ask only for ids and dates first. Downloading every note and item each time
+            // costs several GB a month per running app, and almost always finds no change.
+            var indexJson = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=id,modified_date");
+            if (!RemoteHasChanges(JsonNode.Parse(indexJson) as JsonArray ?? new JsonArray(),
+                                  await _storageService.LoadAllNotesAsync()))
+                return;
 
             var notesJson  = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=*");
             var itemsJson  = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "note_items?select=*&deleted_at_utc=is.null&order=position.asc");
@@ -261,6 +269,39 @@ public sealed class PowerSyncService
         }
     }
 
+    /// <summary>
+    /// True when the merge in RefreshFromSupabaseAsync would change something: a remote note is
+    /// missing here or newer, or a local note is gone from the server. Every client bumps
+    /// modified_date on every edit, item edits included, so ids and dates are enough to tell.
+    /// </summary>
+    internal static bool RemoteHasChanges(JsonArray remoteIndex, IReadOnlyCollection<Note> localNotes)
+    {
+        var localDates = new Dictionary<Guid, DateTime>();
+        foreach (var note in localNotes)
+            localDates[note.Id] = note.ModifiedDate;
+
+        var remoteIds = new HashSet<Guid>();
+        foreach (var node in remoteIndex)
+        {
+            if (node is not JsonObject obj || !TryGetGuid(obj, "id", out var id)) continue;
+            remoteIds.Add(id);
+            if (!localDates.TryGetValue(id, out var localDate)) return true;
+            var remoteDate = ParseDate(obj["modified_date"]?.GetValue<string>());
+            if (remoteDate == null || IsRemoteNewer(remoteDate.Value, localDate)) return true;
+        }
+
+        return localDates.Keys.Any(id => !remoteIds.Contains(id));
+    }
+
+    private static HttpClient CreateHttpClient()
+    {
+        var handler = new HttpClientHandler();
+        // Not available on every platform (the browser build does its own decompression).
+        if (handler.SupportsAutomaticDecompression)
+            handler.AutomaticDecompression = DecompressionMethods.All;
+        return new HttpClient(handler);
+    }
+
     private static async Task<string> GetSupabaseRawAsync(string supabaseUrl, string supabaseKey, string path)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, $"{supabaseUrl.TrimEnd('/')}/rest/v1/{path}");
@@ -293,7 +334,9 @@ public sealed class PowerSyncService
 
     private static bool IsRemoteNewer(DateTime remoteValue, DateTime localValue)
     {
-        return remoteValue.ToUniversalTime() > localValue.ToUniversalTime();
+        // Postgres rounds to microseconds while .NET keeps 100 ns ticks, so our own save can come
+        // back up to half a microsecond "newer". Ignore that, or every other edit re-downloads everything.
+        return remoteValue.ToUniversalTime() - localValue.ToUniversalTime() > TimeSpan.FromTicks(10);
     }
 }
 
