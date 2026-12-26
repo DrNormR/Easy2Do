@@ -73,8 +73,10 @@ export class Api {
 
   /** Same three queries as PowerSyncService.RefreshFromSupabaseAsync. Returns notes in list order. */
   async fetchAll(): Promise<Note[]> {
-    const [noteRows, itemRows, orderRows] = await Promise.all([
-      this.getJson("notes?select=*"),
+    // Notes before items, never together: a save sends the items first and the date last,
+    // so the items read here are always at least as new as the date read before them.
+    const noteRows = await this.getJson("notes?select=*");
+    const [itemRows, orderRows] = await Promise.all([
       this.getJson("note_items?select=*&deleted_at_utc=is.null&order=position.asc"),
       this.getJson("note_order?select=note_id,sort_order&order=sort_order.asc"),
     ]);
@@ -138,50 +140,56 @@ export class Api {
     return inListOrder(byId, orderRows);
   }
 
-  /** Mirrors TryUpsertNoteToSupabaseAsync + TryUpsertNoteItemsToSupabaseAsync. */
+  /**
+   * Mirrors UploadNoteAsync: the new modified_date goes up last. Other devices take a
+   * note's items when its date is newer, so a date that arrived first would pin the
+   * old items on them.
+   */
   async saveNote(note: Note): Promise<void> {
-    await this.request(
-      "POST",
-      "notes",
-      [
-        {
-          id: note.id,
-          title: note.title ?? "",
-          color: note.color || DEFAULT_COLOR,
-          created_date: note.createdDate.toISOString(),
-          modified_date: note.modifiedDate.toISOString(),
-          window_x: note.windowX,
-          window_y: note.windowY,
-          window_width: note.windowWidth,
-          window_height: note.windowHeight,
-          is_pinned: note.isPinned,
-        },
-      ],
-      "resolution=merge-duplicates",
-    );
+    // Built before anything is sent: the note can be edited while this runs, and the
+    // date sent must never be newer than the items sent.
+    const row = {
+      id: note.id,
+      title: note.title ?? "",
+      color: note.color || DEFAULT_COLOR,
+      created_date: note.createdDate.toISOString(),
+      modified_date: note.modifiedDate.toISOString(),
+      window_x: note.windowX,
+      window_y: note.windowY,
+      window_width: note.windowWidth,
+      window_height: note.windowHeight,
+      is_pinned: note.isPinned,
+    };
 
-    if (note.items.length === 0) return;
-    await this.request(
-      "POST",
-      "note_items",
-      note.items.map((item: TodoItem, i: number) => ({
-        id: item.id,
-        note_id: note.id,
-        text: item.text ?? "",
-        is_completed: item.isCompleted,
-        is_heading: item.isHeading,
-        is_important: item.isImportant,
-        text_attachment: item.textAttachment ?? "",
-        due_date: item.dueDate?.toISOString() ?? null,
-        is_alarm_dismissed: item.isAlarmDismissed,
-        snooze_until: item.snoozeUntil?.toISOString() ?? null,
-        created_at_utc: item.createdAtUtc.toISOString(),
-        updated_at_utc: item.updatedAtUtc.toISOString(),
-        deleted_at_utc: null,
-        position: i,
-      })),
-      "resolution=merge-duplicates",
-    );
+    if (note.items.length > 0) {
+      // Items need their note to exist. This only creates it if it's new, dated
+      // slightly older so the real save below still counts as newer.
+      const placeholder = { ...row, modified_date: new Date(note.modifiedDate.getTime() - 1000).toISOString() };
+      await this.request("POST", "notes", [placeholder], "resolution=ignore-duplicates");
+      await this.request(
+        "POST",
+        "note_items",
+        note.items.map((item: TodoItem, i: number) => ({
+          id: item.id,
+          note_id: note.id,
+          text: item.text ?? "",
+          is_completed: item.isCompleted,
+          is_heading: item.isHeading,
+          is_important: item.isImportant,
+          text_attachment: item.textAttachment ?? "",
+          due_date: item.dueDate?.toISOString() ?? null,
+          is_alarm_dismissed: item.isAlarmDismissed,
+          snooze_until: item.snoozeUntil?.toISOString() ?? null,
+          created_at_utc: item.createdAtUtc.toISOString(),
+          updated_at_utc: item.updatedAtUtc.toISOString(),
+          deleted_at_utc: null,
+          position: i,
+        })),
+        "resolution=merge-duplicates",
+      );
+    }
+
+    await this.request("POST", "notes", [row], "resolution=merge-duplicates");
   }
 
   /**

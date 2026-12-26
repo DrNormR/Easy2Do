@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using Easy2Do.Models;
 using Microsoft.Data.Sqlite;
@@ -63,6 +64,7 @@ public class StorageService : IDisposable
         WriteIndented = true
     };
     private static readonly HttpClient HttpClient = new();
+    private readonly SemaphoreSlim _uploadGate = new(1, 1);
 
     public event Action<string>? SyncStatusChanged;
 
@@ -585,8 +587,7 @@ ON CONFLICT(id) DO NOTHING;";
         }
 
         await LogPersistedTitleAsync(note.Id);
-        await TryUpsertNoteToSupabaseAsync(note);
-        await TryUpsertNoteItemsToSupabaseAsync(note);
+        await UploadNoteAsync(note);
     }
 
     public async Task DeleteNoteFileAsync(Guid id)
@@ -954,41 +955,67 @@ INSERT INTO note_items (
         return !string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(key);
     }
 
-    private async Task TryUpsertNoteToSupabaseAsync(Note note)
+    /// <summary>
+    /// Sends the note's new modified_date last. Other devices take a note's items when its date is
+    /// newer, so a date that arrived before the items would pin the old items on them.
+    /// </summary>
+    private async Task UploadNoteAsync(Note note)
     {
         if (!IsSupabaseDevSyncEnabled()) return;
+
+        await _uploadGate.WaitAsync();
         try
         {
-            var payload = new[]
-            {
-                new Dictionary<string, object?>
-                {
-                    ["id"] = note.Id,
-                    ["title"] = note.Title ?? string.Empty,
-                    ["color"] = note.Color ?? "#FFFFE680",
-                    ["created_date"] = note.CreatedDate.ToString("O"),
-                    ["modified_date"] = note.ModifiedDate.ToString("O"),
-                    ["window_x"] = double.IsNaN(note.WindowX) ? 0 : note.WindowX,
-                    ["window_y"] = double.IsNaN(note.WindowY) ? 0 : note.WindowY,
-                    ["window_width"] = double.IsNaN(note.WindowWidth) ? 320 : note.WindowWidth,
-                    ["window_height"] = double.IsNaN(note.WindowHeight) ? 420 : note.WindowHeight,
-                    ["is_pinned"] = note.IsPinned
-                }
-            };
+            // Read the date before the items: the note can be edited while this runs, and the date
+            // sent must never be newer than the items sent. That edit triggers its own save.
+            var modifiedDate = note.ModifiedDate;
+            var row = NoteRow(note, modifiedDate);
 
-            await PostUpsertAsync("notes", payload);
+            // Items need their note to exist. This only creates it if it's new, dated slightly
+            // older so the real save below still counts as newer.
+            var placeholder = NoteRow(note, modifiedDate.AddSeconds(-1));
+            if (await TryUpsertNoteToSupabaseAsync(placeholder, keepExisting: true)
+                && await TryUpsertNoteItemsToSupabaseAsync(note))
+                await TryUpsertNoteToSupabaseAsync(row);
+        }
+        finally
+        {
+            _uploadGate.Release();
+        }
+    }
+
+    private static Dictionary<string, object?> NoteRow(Note note, DateTime modifiedDate) => new()
+    {
+        ["id"] = note.Id,
+        ["title"] = note.Title ?? string.Empty,
+        ["color"] = note.Color ?? "#FFFFE680",
+        ["created_date"] = note.CreatedDate.ToString("O"),
+        ["modified_date"] = modifiedDate.ToString("O"),
+        ["window_x"] = double.IsNaN(note.WindowX) ? 0 : note.WindowX,
+        ["window_y"] = double.IsNaN(note.WindowY) ? 0 : note.WindowY,
+        ["window_width"] = double.IsNaN(note.WindowWidth) ? 320 : note.WindowWidth,
+        ["window_height"] = double.IsNaN(note.WindowHeight) ? 420 : note.WindowHeight,
+        ["is_pinned"] = note.IsPinned
+    };
+
+    private async Task<bool> TryUpsertNoteToSupabaseAsync(Dictionary<string, object?> row, bool keepExisting = false)
+    {
+        try
+        {
+            await PostUpsertAsync("notes", new[] { row }, keepExisting);
+            return true;
         }
         catch (Exception ex)
         {
             var message = $"Supabase note upsert failed: {ex.Message}";
             System.Diagnostics.Debug.WriteLine($"[Supabase] {message}");
             SyncStatusChanged?.Invoke(message);
+            return false;
         }
     }
 
-    private async Task TryUpsertNoteItemsToSupabaseAsync(Note note)
+    private async Task<bool> TryUpsertNoteItemsToSupabaseAsync(Note note)
     {
-        if (!IsSupabaseDevSyncEnabled()) return;
         try
         {
             var remoteItemIds = await GetRemoteNoteItemIdsAsync(note.Id);
@@ -1024,12 +1051,14 @@ INSERT INTO note_items (
 
             if (payload.Count > 0)
                 await PostUpsertAsync("note_items", payload);
+            return true;
         }
         catch (Exception ex)
         {
             var message = $"Supabase item upsert failed: {ex.Message}";
             System.Diagnostics.Debug.WriteLine($"[Supabase] {message}");
             SyncStatusChanged?.Invoke(message);
+            return false;
         }
     }
 
@@ -1106,14 +1135,15 @@ INSERT INTO note_items (
         }
     }
 
-    private async Task PostUpsertAsync(string table, object payload)
+    private async Task PostUpsertAsync(string table, object payload, bool keepExisting = false)
     {
         var supabaseUrl = _settingsService.GetSupabaseUrl();
         var supabaseKey = _settingsService.GetSupabaseApiKey();
         var request = new HttpRequestMessage(HttpMethod.Post, $"{supabaseUrl.TrimEnd('/')}/rest/v1/{table}");
         request.Headers.TryAddWithoutValidation("apikey", supabaseKey);
         request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {supabaseKey}");
-        request.Headers.TryAddWithoutValidation("Prefer", "resolution=merge-duplicates");
+        request.Headers.TryAddWithoutValidation("Prefer",
+            keepExisting ? "resolution=ignore-duplicates" : "resolution=merge-duplicates");
         var json = JsonSerializer.Serialize(payload);
         request.Content = new StringContent(json, Encoding.UTF8, "application/json");
         var response = await HttpClient.SendAsync(request);
