@@ -115,19 +115,24 @@ public sealed class PowerSyncService
         if (string.IsNullOrWhiteSpace(supabaseUrl) || string.IsNullOrWhiteSpace(supabaseKey))
             return;
 
+        // Outside the try: giving up here must not release the gate held by the refresh in progress.
+        if (!await _refreshGate.WaitAsync(0))
+            return;
+
         try
         {
-            if (!await _refreshGate.WaitAsync(0))
-                return;
-
             if (App.MainViewModel != null)
                 await App.MainViewModel.FlushAllPendingSavesAsync();
 
             // Ask only for ids and dates first. Downloading every note and item each time
             // costs several GB a month per running app, and almost always finds no change.
-            var indexJson = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=id,modified_date");
-            if (!RemoteHasChanges(JsonNode.Parse(indexJson) as JsonArray ?? new JsonArray(),
-                                  await _storageService.LoadAllNotesAsync()))
+            var remoteDates = await GetRemoteDatesAsync(supabaseUrl, supabaseKey);
+
+            // Send what the server hasn't got before pulling, then look again at what it has.
+            var (local, pending, tried) = await _storageService.SendPendingAsync(remoteDates);
+            if (tried)
+                remoteDates = await GetRemoteDatesAsync(supabaseUrl, supabaseKey);
+            if (!RemoteHasChanges(remoteDates, local, pending))
                 return;
 
             var notesJson  = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=*");
@@ -205,57 +210,14 @@ public sealed class PowerSyncService
                     orderedIds.Add(oid);
             }
 
-            var localNotes = await _storageService.LoadAllNotesAsync();
-            var localById = new Dictionary<Guid, Note>();
-            foreach (var note in localNotes)
-                localById[note.Id] = note;
-
-            var mergedNotes = new Dictionary<Guid, Note>(localById);
-            var changed = false;
-
-            foreach (var remoteNote in notesById.Values)
-            {
-                if (!localById.TryGetValue(remoteNote.Id, out var localNote))
-                {
-                    mergedNotes[remoteNote.Id] = remoteNote;
-                    changed = true;
-                    continue;
-                }
-
-                if (IsRemoteNewer(remoteNote.ModifiedDate, localNote.ModifiedDate))
-                {
-                    mergedNotes[remoteNote.Id] = remoteNote;
-                    changed = true;
-                }
-            }
-
-            foreach (var localNote in localNotes)
-            {
-                if (!notesById.ContainsKey(localNote.Id) && mergedNotes.Remove(localNote.Id))
-                    changed = true;
-            }
-
-            var mergedOrder = localNotes
-                .Where(n => mergedNotes.ContainsKey(n.Id))
-                .Select(n => n.Id)
-                .ToList();
-            foreach (var noteId in orderedIds)
-            {
-                if (mergedNotes.ContainsKey(noteId) && !mergedOrder.Contains(noteId))
-                {
-                    mergedOrder.Add(noteId);
-                    changed = true;
-                }
-            }
-
-            if (!changed)
+            if (!await _storageService.MergeAsync((localNotes, unsent) =>
+                    Merge(notesById, orderedIds, local, pending, localNotes, unsent)))
             {
                 Console.WriteLine("[Sync] Remote snapshot is not newer than local state; skipping merge.");
                 return;
             }
 
-            Console.WriteLine("[Sync] Merging remote snapshot into local state.");
-            await _storageService.ReplaceAllNotesAsync(new List<Note>(mergedNotes.Values), mergedOrder);
+            Console.WriteLine("[Sync] Merged remote snapshot into local state.");
             DataRefreshed?.Invoke();
         }
         catch (Exception ex)
@@ -264,33 +226,90 @@ public sealed class PowerSyncService
         }
         finally
         {
-            if (_refreshGate.CurrentCount == 0)
-                _refreshGate.Release();
+            _refreshGate.Release();
         }
     }
 
     /// <summary>
-    /// True when the merge in RefreshFromSupabaseAsync would change something: a remote note is
-    /// missing here or newer, or a local note is gone from the server. Every client bumps
-    /// modified_date on every edit, item edits included, so ids and dates are enough to tell.
+    /// Takes remote notes that are new or newer, and drops local notes the server no longer has.
+    /// Notes not sent yet are kept (missing there doesn't mean deleted), and notes deleted here
+    /// are not brought back. Returns null when that changes nothing.
+    /// The "before" values are from just before the download. A note created or deleted here since
+    /// then may be fully sent by now, yet the downloaded snapshot can't know about it.
     /// </summary>
-    internal static bool RemoteHasChanges(JsonArray remoteIndex, IReadOnlyCollection<Note> localNotes)
+    private static (List<Note> Notes, List<Guid> Order)? Merge(
+        Dictionary<Guid, Note> remoteById, List<Guid> remoteOrder,
+        List<Note> localBefore, PendingChanges pendingBefore,
+        List<Note> localNotes, PendingChanges pending)
     {
-        var localDates = new Dictionary<Guid, DateTime>();
-        foreach (var note in localNotes)
-            localDates[note.Id] = note.ModifiedDate;
+        var idsBefore = localBefore.Select(n => n.Id).ToHashSet();
+        var localById = localNotes.ToDictionary(n => n.Id);
+        var merged = new Dictionary<Guid, Note>(localById);
+        var changed = false;
 
-        var remoteIds = new HashSet<Guid>();
-        foreach (var node in remoteIndex)
+        foreach (var remote in remoteById.Values)
         {
-            if (node is not JsonObject obj || !TryGetGuid(obj, "id", out var id)) continue;
-            remoteIds.Add(id);
-            if (!localDates.TryGetValue(id, out var localDate)) return true;
-            var remoteDate = ParseDate(obj["modified_date"]?.GetValue<string>());
-            if (remoteDate == null || IsRemoteNewer(remoteDate.Value, localDate)) return true;
+            if (pending.Deletes.Contains(remote.Id) || pendingBefore.Deletes.Contains(remote.Id)) continue;
+            if (localById.TryGetValue(remote.Id, out var local)
+                    ? !IsRemoteNewer(remote.ModifiedDate, local.ModifiedDate)
+                    : idsBefore.Contains(remote.Id)) continue; // deleted here during the download
+            merged[remote.Id] = remote;
+            changed = true;
         }
 
-        return localDates.Keys.Any(id => !remoteIds.Contains(id));
+        foreach (var local in localNotes)
+        {
+            if (!remoteById.ContainsKey(local.Id)
+                && idsBefore.Contains(local.Id)
+                && !pendingBefore.Notes.Contains(local.Id)
+                && !pending.Notes.Contains(local.Id))
+            {
+                merged.Remove(local.Id);
+                changed = true;
+            }
+        }
+
+        var order = localNotes.Where(n => merged.ContainsKey(n.Id)).Select(n => n.Id).ToList();
+        foreach (var id in remoteOrder)
+        {
+            if (merged.ContainsKey(id) && !order.Contains(id))
+            {
+                order.Add(id);
+                changed = true;
+            }
+        }
+
+        return changed ? (merged.Values.ToList(), order) : null;
+    }
+
+    /// <summary>
+    /// True when Merge would change something. Every client bumps modified_date on every edit,
+    /// item edits included, so ids and dates are enough to tell.
+    /// </summary>
+    internal static bool RemoteHasChanges(
+        IReadOnlyDictionary<Guid, DateTime> remoteDates, IReadOnlyCollection<Note> localNotes, PendingChanges pending)
+    {
+        var localDates = localNotes.ToDictionary(n => n.Id, n => n.ModifiedDate);
+
+        return remoteDates.Any(r => !pending.Deletes.Contains(r.Key)
+                   && (!localDates.TryGetValue(r.Key, out var localDate) || IsRemoteNewer(r.Value, localDate)))
+               || localDates.Keys.Any(id => !remoteDates.ContainsKey(id) && !pending.Notes.Contains(id));
+    }
+
+    private static async Task<Dictionary<Guid, DateTime>> GetRemoteDatesAsync(string supabaseUrl, string supabaseKey)
+    {
+        var json = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=id,modified_date");
+        // Anything but a list is an error page, not "the server has no notes".
+        if (JsonNode.Parse(json) is not JsonArray rows)
+            throw new InvalidOperationException("Unexpected reply from the sync server.");
+
+        var dates = new Dictionary<Guid, DateTime>();
+        foreach (var node in rows)
+        {
+            if (node is JsonObject obj && TryGetGuid(obj, "id", out var id))
+                dates[id] = ParseDate(obj["modified_date"]?.GetValue<string>()) ?? DateTime.Now;
+        }
+        return dates;
     }
 
     private static HttpClient CreateHttpClient()
@@ -332,7 +351,7 @@ public sealed class PowerSyncService
         return null;
     }
 
-    private static bool IsRemoteNewer(DateTime remoteValue, DateTime localValue)
+    internal static bool IsRemoteNewer(DateTime remoteValue, DateTime localValue)
     {
         // Postgres rounds to microseconds while .NET keeps 100 ns ticks, so our own save can come
         // back up to half a microsecond "newer". Ignore that, or every other edit re-downloads everything.

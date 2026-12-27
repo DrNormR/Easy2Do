@@ -65,6 +65,8 @@ public class StorageService : IDisposable
     };
     private static readonly HttpClient HttpClient = new();
     private readonly SemaphoreSlim _uploadGate = new(1, 1);
+    // Held while the local database is changed, so a pull can't replace it halfway through a save.
+    private readonly SemaphoreSlim _localGate = new(1, 1);
 
     public event Action<string>? SyncStatusChanged;
 
@@ -138,6 +140,7 @@ CREATE TABLE IF NOT EXISTS note_order (
 ";
             command.ExecuteNonQuery();
             EnsureNoteOrderHasIdColumn(connection);
+            EnsurePendingTables(connection);
 
             _initialized = true;
             _initializedForPath = dbPath;
@@ -489,10 +492,53 @@ ORDER BY position;";
         EnsureDatabaseInitialized();
         NormalizeItems(note);
         NormalizeWindowBounds(note);
+
+        bool edited;
+        await _localGate.WaitAsync();
+        try
+        {
+            edited = await SaveNoteLocallyAsync(note);
+        }
+        finally
+        {
+            _localGate.Release();
+        }
+
+        try
+        {
+            var json = JsonSerializer.Serialize(note, JsonOptions);
+            await _backupService.BackupNoteAsync(note.Id, json);
+        }
+        catch
+        {
+            // best-effort backup
+        }
+
+        await LogPersistedTitleAsync(note.Id);
+        if (edited)
+            await UploadNoteAsync(note);
+    }
+
+    /// <summary>
+    /// Returns false when the note was saved without having been edited. Every edit moves
+    /// ModifiedDate, and the app re-saves all notes when it closes; uploading those would
+    /// overwrite newer edits from other devices.
+    /// </summary>
+    private async Task<bool> SaveNoteLocallyAsync(Note note)
+    {
         Console.WriteLine($"[Storage] SaveNote {note.Id} '{note.Title}' to {GetDatabasePath()}");
 
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction();
+
+        bool edited;
+        using (var stored = connection.CreateCommand())
+        {
+            stored.Transaction = transaction;
+            stored.CommandText = "SELECT modified_date FROM notes WHERE id = $id;";
+            stored.Parameters.AddWithValue("$id", note.Id.ToString());
+            edited = await stored.ExecuteScalarAsync() is not string date || FromDb(date) != note.ModifiedDate;
+        }
 
         using (var command = connection.CreateCommand())
         {
@@ -574,26 +620,37 @@ ON CONFLICT(id) DO NOTHING;";
             await ensureOrder.ExecuteNonQueryAsync();
         }
 
+        if (edited)
+        {
+            // Same transaction as the note itself, so an edit can't be saved here yet forgotten for upload.
+            MarkPending(connection, transaction, PendingNote, note.Id);
+            ClearPending(connection, transaction, PendingDelete, note.Id);
+        }
+
         transaction.Commit();
-
-        try
-        {
-            var json = JsonSerializer.Serialize(note, JsonOptions);
-            await _backupService.BackupNoteAsync(note.Id, json);
-        }
-        catch
-        {
-            // best-effort backup
-        }
-
-        await LogPersistedTitleAsync(note.Id);
-        await UploadNoteAsync(note);
+        return edited;
     }
 
     public async Task DeleteNoteFileAsync(Guid id)
     {
         EnsureDatabaseInitialized();
 
+        await _localGate.WaitAsync();
+        try
+        {
+            await DeleteNoteLocallyAsync(id);
+        }
+        finally
+        {
+            _localGate.Release();
+        }
+
+        _backupService.DeleteBackupsForNote(id);
+        await TryDeleteNoteFromSupabaseAsync(id);
+    }
+
+    private async Task DeleteNoteLocallyAsync(Guid id)
+    {
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction();
 
@@ -621,10 +678,9 @@ ON CONFLICT(id) DO NOTHING;";
             await deleteOrder.ExecuteNonQueryAsync();
         }
 
+        ClearPending(connection, transaction, PendingNote, id);
+        MarkPending(connection, transaction, PendingDelete, id);
         transaction.Commit();
-
-        _backupService.DeleteBackupsForNote(id);
-        await TryDeleteNoteFromSupabaseAsync(id);
     }
 
     public async Task TryDeleteNoteItemFromSupabaseAsync(Guid itemId)
@@ -674,6 +730,21 @@ ON CONFLICT(id) DO NOTHING;";
     {
         EnsureDatabaseInitialized();
 
+        await _localGate.WaitAsync();
+        try
+        {
+            await SaveManifestLocallyAsync(noteIds);
+        }
+        finally
+        {
+            _localGate.Release();
+        }
+
+        await TryUpsertNoteOrderToSupabaseAsync(noteIds);
+    }
+
+    private async Task SaveManifestLocallyAsync(IList<Guid> noteIds)
+    {
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction();
 
@@ -695,8 +766,8 @@ ON CONFLICT(id) DO NOTHING;";
             await insert.ExecuteNonQueryAsync();
         }
 
+        MarkPending(connection, transaction, PendingOrder, Guid.Empty);
         transaction.Commit();
-        await TryUpsertNoteOrderToSupabaseAsync(noteIds);
     }
 
     public async Task RestoreBackupAsync(string backupFilePath)
@@ -817,10 +888,31 @@ ON CONFLICT(id) DO NOTHING;";
     {
     }
 
-    public async Task ReplaceAllNotesAsync(IReadOnlyList<Note> notes, IReadOnlyList<Guid> orderedIds)
+    /// <summary>
+    /// Runs a merge against the current local notes and stores its result. Nothing else can change
+    /// the local notes meanwhile. The merge returns null to leave them as they are.
+    /// </summary>
+    public async Task<bool> MergeAsync(
+        Func<List<Note>, PendingChanges, (List<Note> Notes, List<Guid> Order)?> merge)
     {
         EnsureDatabaseInitialized();
 
+        await _localGate.WaitAsync();
+        try
+        {
+            if (merge(await LoadAllNotesAsync(), GetPendingChanges()) is not { } result)
+                return false;
+            await ReplaceAllNotesAsync(result.Notes, result.Order);
+            return true;
+        }
+        finally
+        {
+            _localGate.Release();
+        }
+    }
+
+    private async Task ReplaceAllNotesAsync(IReadOnlyList<Note> notes, IReadOnlyList<Guid> orderedIds)
+    {
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction();
 
@@ -955,6 +1047,186 @@ INSERT INTO note_items (
         return !string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(key);
     }
 
+    // ──────────────────────────── Unsent changes ────────────────────────────
+    // What the server hasn't confirmed yet. Kept in the database so it survives a restart, retried
+    // on every sync, and used to tell a note that was never sent from one deleted elsewhere.
+
+    private const string PendingNote = "note";
+    private const string PendingDelete = "delete";
+    private const string PendingOrder = "order";
+
+    private void EnsurePendingTables(SqliteConnection connection)
+    {
+        using var command = connection.CreateCommand();
+        // An existing database that syncs already belongs to this server. With sync off, its notes
+        // have never been sent, so leave the server blank and they are all sent once it is on.
+        command.CommandText = @"
+CREATE TABLE IF NOT EXISTS sync_pending (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO sync_state (key, value) VALUES ('server', $server);";
+        command.Parameters.AddWithValue("$server", IsSupabaseDevSyncEnabled() ? ServerKey() : string.Empty);
+        command.ExecuteNonQuery();
+    }
+
+    private string ServerKey() => _settingsService.GetSupabaseUrl().Trim().TrimEnd('/').ToLowerInvariant();
+
+    private static void MarkPending(SqliteConnection connection, SqliteTransaction transaction, string kind, Guid id)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = @"
+INSERT INTO sync_pending (kind, id, version) VALUES ($kind, $id, 1)
+ON CONFLICT(kind, id) DO UPDATE SET version = version + 1;";
+        command.Parameters.AddWithValue("$kind", kind);
+        command.Parameters.AddWithValue("$id", id.ToString());
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>With a version, only clears it if nothing changed since that version was read.</summary>
+    private static void ClearPending(
+        SqliteConnection connection, SqliteTransaction? transaction, string kind, Guid id, long? version = null)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            "DELETE FROM sync_pending WHERE kind = $kind AND id = $id AND ($version IS NULL OR version = $version);";
+        command.Parameters.AddWithValue("$kind", kind);
+        command.Parameters.AddWithValue("$id", id.ToString());
+        command.Parameters.AddWithValue("$version", (object?)version ?? DBNull.Value);
+        command.ExecuteNonQuery();
+    }
+
+    private void ClearPending(string kind, Guid id, long version)
+    {
+        using var connection = OpenConnection();
+        ClearPending(connection, null, kind, id, version);
+    }
+
+    private long? GetPendingVersion(string kind, Guid id)
+    {
+        using var connection = OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT version FROM sync_pending WHERE kind = $kind AND id = $id;";
+        command.Parameters.AddWithValue("$kind", kind);
+        command.Parameters.AddWithValue("$id", id.ToString());
+        return command.ExecuteScalar() as long?;
+    }
+
+    private PendingChanges GetPendingChanges()
+    {
+        var notes = new HashSet<Guid>();
+        var deletes = new HashSet<Guid>();
+        var order = false;
+
+        using var connection = OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT kind, id FROM sync_pending;";
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            var id = Guid.Parse(reader.GetString(1));
+            switch (reader.GetString(0))
+            {
+                case PendingNote: notes.Add(id); break;
+                case PendingDelete: deletes.Add(id); break;
+                case PendingOrder: order = true; break;
+            }
+        }
+
+        return new PendingChanges(notes, deletes, order);
+    }
+
+    /// <summary>
+    /// Retries everything the server hasn't confirmed. Takes the server's current note dates, so an
+    /// edit made here while offline never overwrites a newer one from another device. Returns the
+    /// local notes, what is still unsent, and whether anything was tried (so the dates are now old).
+    /// </summary>
+    public async Task<(List<Note> Notes, PendingChanges Pending, bool Tried)> SendPendingAsync(
+        IReadOnlyDictionary<Guid, DateTime> remoteDates)
+    {
+        EnsureDatabaseInitialized();
+
+        await _localGate.WaitAsync();
+        try
+        {
+            await MarkUnsentNotesAsync(remoteDates);
+        }
+        finally
+        {
+            _localGate.Release();
+        }
+
+        var pending = GetPendingChanges();
+        var tried = pending.Any;
+
+        foreach (var id in pending.Deletes)
+            await TryDeleteNoteFromSupabaseAsync(id);
+
+        foreach (var id in pending.Notes)
+        {
+            var version = GetPendingVersion(PendingNote, id);
+            var note = await LoadNoteAsync(id);
+            if (version == null) continue;
+
+            if (note == null || (remoteDates.TryGetValue(id, out var remoteDate)
+                                 && PowerSyncService.IsRemoteNewer(remoteDate, note.ModifiedDate)))
+                ClearPending(PendingNote, id, version.Value); // the newer remote copy wins
+            else
+                await UploadNoteAsync(note);
+        }
+
+        var notes = await LoadAllNotesAsync();
+        if (pending.Order) // after the notes, because order rows point at them
+            await TryUpsertNoteOrderToSupabaseAsync(notes.Select(n => n.Id).ToList());
+
+        return (notes, tried ? GetPendingChanges() : pending, tried);
+    }
+
+    /// <summary>
+    /// Marks notes this server has never been sent: all of them after switching to another server,
+    /// otherwise any whose local date is ahead (edits an older version of the app failed to send).
+    /// </summary>
+    private async Task MarkUnsentNotesAsync(IReadOnlyDictionary<Guid, DateTime> remoteDates)
+    {
+        var notes = await LoadAllNotesAsync();
+        var pending = GetPendingChanges();
+
+        using var connection = OpenConnection();
+        using var read = connection.CreateCommand();
+        read.CommandText = "SELECT value FROM sync_state WHERE key = 'server';";
+        var newServer = read.ExecuteScalar() as string != ServerKey();
+
+        var unsent = notes.Where(n => !pending.Notes.Contains(n.Id) && (newServer
+            || (remoteDates.TryGetValue(n.Id, out var remoteDate)
+                && PowerSyncService.IsRemoteNewer(n.ModifiedDate, remoteDate)))).ToList();
+        if (unsent.Count == 0 && !newServer) return;
+
+        using var transaction = connection.BeginTransaction();
+        foreach (var note in unsent)
+            MarkPending(connection, transaction, PendingNote, note.Id);
+        if (newServer)
+        {
+            if (notes.Count > 0)
+                MarkPending(connection, transaction, PendingOrder, Guid.Empty);
+            using var write = connection.CreateCommand();
+            write.Transaction = transaction;
+            write.CommandText = "UPDATE sync_state SET value = $server WHERE key = 'server';";
+            write.Parameters.AddWithValue("$server", ServerKey());
+            write.ExecuteNonQuery();
+        }
+        transaction.Commit();
+    }
+
     /// <summary>
     /// Sends the note's new modified_date last. Other devices take a note's items when its date is
     /// newer, so a date that arrived before the items would pin the old items on them.
@@ -966,6 +1238,9 @@ INSERT INTO note_items (
         await _uploadGate.WaitAsync();
         try
         {
+            // Already sent by an earlier upload, or the note was deleted while this one waited.
+            if (GetPendingVersion(PendingNote, note.Id) is not { } version) return;
+
             // Read the date before the items: the note can be edited while this runs, and the date
             // sent must never be newer than the items sent. That edit triggers its own save.
             var modifiedDate = note.ModifiedDate;
@@ -975,8 +1250,9 @@ INSERT INTO note_items (
             // older so the real save below still counts as newer.
             var placeholder = NoteRow(note, modifiedDate.AddSeconds(-1));
             if (await TryUpsertNoteToSupabaseAsync(placeholder, keepExisting: true)
-                && await TryUpsertNoteItemsToSupabaseAsync(note))
-                await TryUpsertNoteToSupabaseAsync(row);
+                && await TryUpsertNoteItemsToSupabaseAsync(note)
+                && await TryUpsertNoteToSupabaseAsync(row))
+                ClearPending(PendingNote, note.Id, version);
         }
         finally
         {
@@ -1098,6 +1374,7 @@ INSERT INTO note_items (
         if (!IsSupabaseDevSyncEnabled()) return;
         try
         {
+            if (GetPendingVersion(PendingOrder, Guid.Empty) is not { } version) return;
             var payload = new List<Dictionary<string, object?>>();
             for (var i = 0; i < noteIds.Count; i++)
             {
@@ -1111,6 +1388,7 @@ INSERT INTO note_items (
 
             if (payload.Count > 0)
                 await PostUpsertAsync("note_order", payload);
+            ClearPending(PendingOrder, Guid.Empty, version);
         }
         catch (Exception ex)
         {
@@ -1123,9 +1401,21 @@ INSERT INTO note_items (
     private async Task TryDeleteNoteFromSupabaseAsync(Guid id)
     {
         if (!IsSupabaseDevSyncEnabled()) return;
+
+        await _uploadGate.WaitAsync(); // after any upload of this note that is still running
         try
         {
-            await DeleteAsync("notes", id, requireRow: true);
+            if (GetPendingVersion(PendingDelete, id) is not { } version) return;
+            try
+            {
+                await DeleteAsync("notes", id, requireRow: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // No row was deleted: fine if it is already gone, a real failure if it is still there.
+                if (await ExistsInSupabaseAsync("notes", id)) throw;
+            }
+            ClearPending(PendingDelete, id, version);
         }
         catch (Exception ex)
         {
@@ -1133,6 +1423,23 @@ INSERT INTO note_items (
             System.Diagnostics.Debug.WriteLine($"[Supabase] {message}");
             SyncStatusChanged?.Invoke(message);
         }
+        finally
+        {
+            _uploadGate.Release();
+        }
+    }
+
+    private async Task<bool> ExistsInSupabaseAsync(string table, Guid id)
+    {
+        var request = new HttpRequestMessage(
+            HttpMethod.Get,
+            $"{_settingsService.GetSupabaseUrl().TrimEnd('/')}/rest/v1/{table}?select=id&id=eq.{id}");
+        var key = _settingsService.GetSupabaseApiKey();
+        request.Headers.TryAddWithoutValidation("apikey", key);
+        request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
+        var response = await HttpClient.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadAsStringAsync()).Trim() != "[]";
     }
 
     private async Task PostUpsertAsync(string table, object payload, bool keepExisting = false)
@@ -1190,6 +1497,12 @@ INSERT INTO note_items (
             Console.WriteLine($"[Storage] Persisted title read failed: {ex.Message}");
         }
     }
+}
+
+/// <summary>Local changes the sync server hasn't confirmed yet.</summary>
+public sealed record PendingChanges(IReadOnlySet<Guid> Notes, IReadOnlySet<Guid> Deletes, bool Order)
+{
+    public bool Any => Notes.Count > 0 || Deletes.Count > 0 || Order;
 }
 
 public record NoteLockAcquireResult(
