@@ -726,6 +726,10 @@ ON CONFLICT(id) DO NOTHING;";
         }
     }
 
+    /// <summary>
+    /// Stores the note order and sends it to the other devices. Call it only when the order was
+    /// changed here: anything else would replace an order set on another device with an old one.
+    /// </summary>
     public async Task SaveManifestAsync(IList<Guid> noteIds)
     {
         EnsureDatabaseInitialized();
@@ -740,7 +744,7 @@ ON CONFLICT(id) DO NOTHING;";
             _localGate.Release();
         }
 
-        await TryUpsertNoteOrderToSupabaseAsync(noteIds);
+        await TryUpsertNoteOrderToSupabaseAsync();
     }
 
     private async Task SaveManifestLocallyAsync(IList<Guid> noteIds)
@@ -1195,7 +1199,7 @@ ON CONFLICT(kind, id) DO UPDATE SET version = version + 1;";
 
         var notes = await LoadAllNotesAsync();
         if (pending.Order) // after the notes, because order rows point at them
-            await TryUpsertNoteOrderToSupabaseAsync(notes.Select(n => n.Id).ToList());
+            await TryUpsertNoteOrderToSupabaseAsync();
 
         return (notes, tried ? GetPendingChanges() : pending, tried);
     }
@@ -1377,12 +1381,32 @@ ON CONFLICT(kind, id) DO UPDATE SET version = version + 1;";
         public Guid Id { get; set; }
     }
 
-    private async Task TryUpsertNoteOrderToSupabaseAsync(IList<Guid> noteIds)
+    private List<Guid> LoadStoredOrder()
+    {
+        using var connection = OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText =
+            "SELECT note_id FROM note_order WHERE note_id IN (SELECT id FROM notes) ORDER BY sort_order;";
+        using var reader = command.ExecuteReader();
+        var ids = new List<Guid>();
+        while (reader.Read())
+        {
+            if (Guid.TryParse(reader.GetString(0), out var id))
+                ids.Add(id);
+        }
+        return ids;
+    }
+
+    private async Task TryUpsertNoteOrderToSupabaseAsync()
     {
         if (!IsSupabaseDevSyncEnabled()) return;
+
+        // One at a time, each sending the order as stored now, so two quick moves can't arrive swapped.
+        await _uploadGate.WaitAsync();
         try
         {
             if (GetPendingVersion(PendingOrder, Guid.Empty) is not { } version) return;
+            var noteIds = LoadStoredOrder();
             var payload = new List<Dictionary<string, object?>>();
             for (var i = 0; i < noteIds.Count; i++)
             {
@@ -1403,6 +1427,10 @@ ON CONFLICT(kind, id) DO UPDATE SET version = version + 1;";
             var message = $"Supabase order upsert failed: {ex.Message}";
             System.Diagnostics.Debug.WriteLine($"[Supabase] {message}");
             SyncStatusChanged?.Invoke(message);
+        }
+        finally
+        {
+            _uploadGate.Release();
         }
     }
 

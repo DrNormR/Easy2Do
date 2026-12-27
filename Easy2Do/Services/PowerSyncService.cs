@@ -124,20 +124,28 @@ public sealed class PowerSyncService
             if (App.MainViewModel != null)
                 await App.MainViewModel.FlushAllPendingSavesAsync();
 
-            // Ask only for ids and dates first. Downloading every note and item each time
-            // costs several GB a month per running app, and almost always finds no change.
-            var remoteDates = await GetRemoteDatesAsync(supabaseUrl, supabaseKey);
+            // Ask only for ids, dates and the list order first. Downloading every note and item
+            // each time costs several GB a month per running app, and almost always finds no change.
+            var (remoteDates, remoteOrder) = await GetRemoteIndexAsync(supabaseUrl, supabaseKey);
 
             // Send what the server hasn't got before pulling, then look again at what it has.
             var (local, pending, tried) = await _storageService.SendPendingAsync(remoteDates);
             if (tried)
-                remoteDates = await GetRemoteDatesAsync(supabaseUrl, supabaseKey);
+                (remoteDates, remoteOrder) = await GetRemoteIndexAsync(supabaseUrl, supabaseKey);
             if (!RemoteHasChanges(remoteDates, local, pending))
+            {
+                // The notes match. A list rearranged on another device needs no download.
+                if (await _storageService.MergeAsync((localNotes, unsent) =>
+                        MergeOrder(remoteOrder, localNotes, local, pending, localNotes, unsent) is { } newOrder
+                            ? (localNotes, newOrder)
+                            : null))
+                    DataRefreshed?.Invoke();
                 return;
+            }
 
             var notesJson  = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=*");
             var itemsJson  = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "note_items?select=*&deleted_at_utc=is.null&order=position.asc");
-            var orderJson  = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "note_order?select=note_id,sort_order&order=sort_order.asc");
+            var orderJson  = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, OrderQuery);
 
             var notesArray  = JsonNode.Parse(notesJson)  as JsonArray ?? new JsonArray();
             var itemsArray  = JsonNode.Parse(itemsJson)  as JsonArray ?? new JsonArray();
@@ -202,13 +210,7 @@ public sealed class PowerSyncService
                 note.Items.Add(item);
             }
 
-            var orderedIds = new List<Guid>();
-            foreach (var orderNode in orderArray)
-            {
-                if (orderNode is not JsonObject obj) continue;
-                if (TryGetGuid(obj, "note_id", out var oid))
-                    orderedIds.Add(oid);
-            }
+            var orderedIds = ParseOrder(orderArray);
 
             if (!await _storageService.MergeAsync((localNotes, unsent) =>
                     Merge(notesById, orderedIds, local, pending, localNotes, unsent)))
@@ -269,17 +271,29 @@ public sealed class PowerSyncService
             }
         }
 
-        var order = localNotes.Where(n => merged.ContainsKey(n.Id)).Select(n => n.Id).ToList();
-        foreach (var id in remoteOrder)
-        {
-            if (merged.ContainsKey(id) && !order.Contains(id))
-            {
-                order.Add(id);
-                changed = true;
-            }
-        }
+        var order = MergeOrder(remoteOrder, merged.Values, localBefore, pendingBefore, localNotes, pending);
+        if (order == null && !changed) return null;
+        return (merged.Values.ToList(), order ?? localNotes.Select(n => n.Id).ToList());
+    }
 
-        return changed ? (merged.Values.ToList(), order) : null;
+    /// <summary>
+    /// The order to list the merged notes in, or null if that is how they already are. Follows the
+    /// server, unless the order was changed here and the server's copy doesn't include that yet.
+    /// </summary>
+    private static List<Guid>? MergeOrder(
+        List<Guid> remoteOrder, IReadOnlyCollection<Note> merged,
+        List<Note> localBefore, PendingChanges pendingBefore,
+        List<Note> localNotes, PendingChanges pending)
+    {
+        var localOrder = localNotes.Select(n => n.Id).ToList();
+        var changedHere = pending.Order || pendingBefore.Order
+                          || !localOrder.SequenceEqual(localBefore.Select(n => n.Id));
+
+        var kept = merged.Select(n => n.Id).ToHashSet();
+        var order = (changedHere ? localOrder.Concat(remoteOrder) : remoteOrder.Concat(localOrder))
+            .Concat(merged.Select(n => n.Id)) // notes with no place in either list go last
+            .Where(kept.Contains).Distinct().ToList();
+        return order.SequenceEqual(localOrder) ? null : order;
     }
 
     /// <summary>
@@ -296,9 +310,28 @@ public sealed class PowerSyncService
                || localDates.Keys.Any(id => !remoteDates.ContainsKey(id) && !pending.Notes.Contains(id));
     }
 
-    private static async Task<Dictionary<Guid, DateTime>> GetRemoteDatesAsync(string supabaseUrl, string supabaseKey)
+    // The id settles ties, which would otherwise come back in a different order each time.
+    private const string OrderQuery = "note_order?select=note_id&order=sort_order.asc,note_id.asc";
+
+    private static List<Guid> ParseOrder(JsonArray rows)
     {
-        var json = await GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=id,modified_date");
+        var ids = new List<Guid>();
+        foreach (var node in rows)
+        {
+            if (node is JsonObject obj && TryGetGuid(obj, "note_id", out var id))
+                ids.Add(id);
+        }
+        return ids;
+    }
+
+    private static async Task<(Dictionary<Guid, DateTime> Dates, List<Guid> Order)> GetRemoteIndexAsync(
+        string supabaseUrl, string supabaseKey)
+    {
+        var orderTask = GetSupabaseRawAsync(supabaseUrl, supabaseKey, OrderQuery);
+        var datesTask = GetSupabaseRawAsync(supabaseUrl, supabaseKey, "notes?select=id,modified_date");
+        await Task.WhenAll(orderTask, datesTask);
+
+        var json = datesTask.Result;
         // Anything but a list is an error page, not "the server has no notes".
         if (JsonNode.Parse(json) is not JsonArray rows)
             throw new InvalidOperationException("Unexpected reply from the sync server.");
@@ -309,7 +342,10 @@ public sealed class PowerSyncService
             if (node is JsonObject obj && TryGetGuid(obj, "id", out var id))
                 dates[id] = ParseDate(obj["modified_date"]?.GetValue<string>()) ?? DateTime.Now;
         }
-        return dates;
+
+        if (JsonNode.Parse(orderTask.Result) is not JsonArray orderRows)
+            throw new InvalidOperationException("Unexpected reply from the sync server.");
+        return (dates, ParseOrder(orderRows));
     }
 
     private static HttpClient CreateHttpClient()

@@ -97,8 +97,6 @@ public partial class App : Application
             {
                 await StorageService.SaveNoteAsync(note);
             }
-            var ids = MainViewModel.Notes.Select(n => n.Id).ToList();
-            await StorageService.SaveManifestAsync(ids);
         }
     }
 

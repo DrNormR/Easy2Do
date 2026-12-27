@@ -10,6 +10,13 @@
     <vm:MainViewModel />
   </Design.DataContext>
 
+  <UserControl.Styles>
+    <!-- The note being dragged floats above the others -->
+    <Style Selector="Border.dragging">
+      <Setter Property="BoxShadow" Value="0 6 18 0 #55000000"/>
+    </Style>
+  </UserControl.Styles>
+
   <Panel>
   <!-- Detail overlay (NoteView / SettingsView on mobile) -->
   <ContentControl Content="{Binding ActiveDetailViewModel}"
@@ -47,17 +54,35 @@
             BorderThickness="1" 
             CornerRadius="8"
             Background="White">
-      <ScrollViewer>
-        <ItemsControl ItemsSource="{Binding Notes}">
+      <ScrollViewer x:Name="NotesScroll">
+        <ItemsControl x:Name="NotesList"
+                      ItemsSource="{Binding Notes}"
+                      PointerMoved="OnNotesPointerMoved"
+                      PointerReleased="OnNotesPointerReleased"
+                      PointerCaptureLost="OnNotesPointerCaptureLost">
           <ItemsControl.ItemTemplate>
             <DataTemplate>
               <Border Margin="6" 
                       Padding="10" 
-                      BorderBrush="#FFDDDDDD" 
+                      BorderBrush="#33000000" 
                       BorderThickness="1" 
                       CornerRadius="5"
-                      Background="#FFF9F9F9">
-                <Grid RowDefinitions="Auto,Auto">
+                      Background="{Binding Color}"
+                      PointerPressed="OnCardPointerPressed">
+                <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto">
+                  <!-- Drag handle. With a mouse the whole card drags; on touch only this does. -->
+                  <Border Grid.Column="1"
+                          Background="Transparent"
+                          Padding="12,2,4,8"
+                          VerticalAlignment="Top"
+                          Cursor="SizeAll"
+                          ToolTip.Tip="Drag to reorder"
+                          PointerPressed="OnHandlePointerPressed">
+                    <TextBlock Text="&#x2630;"
+                               FontSize="15"
+                               Foreground="#99222222"/>
+                  </Border>
+
                   <!-- Note Info -->
                   <StackPanel Grid.Row="0" Spacing="3">
                     <TextBlock Text="{Binding Title}" 
@@ -67,7 +92,7 @@
                                FontFamily="{StaticResource BodyFontFamily}"
                                TextTrimming="CharacterEllipsis"/>
                     <TextBlock FontSize="11"
-                               Foreground="#FF666666"
+                               Foreground="#CC222222"
                                FontFamily="{StaticResource BodyFontFamily}">
                       <Run Text="Items: "/>
                       <Run Text="{Binding Items.Count}"/>
@@ -78,6 +103,7 @@
 
                   <!-- Action Buttons -->
                   <StackPanel Grid.Row="1" 
+                              Grid.ColumnSpan="2"
                               Orientation="Horizontal" 
                               Spacing="5"
                               Margin="0,8,0,0">

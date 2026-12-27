@@ -33,8 +33,9 @@ public partial class MainViewModel : ViewModelBase
 
     public bool HasActiveDetail => ActiveDetailViewModel != null;
 
-    partial void OnActiveDetailViewModelChanged(ViewModelBase? value)
+    partial void OnActiveDetailViewModelChanged(ViewModelBase? oldValue, ViewModelBase? newValue)
     {
+        (oldValue as NoteViewModel)?.Detach();
         OnPropertyChanged(nameof(HasActiveDetail));
     }
 
@@ -49,6 +50,9 @@ public partial class MainViewModel : ViewModelBase
     // New notes on screen whose first save is still running, so a reload can't find them yet.
     private readonly HashSet<Guid> _creating = new();
     private static readonly TimeSpan DebounceDelay = TimeSpan.FromMilliseconds(1200);
+    // Moves made here, and how many of them are still being saved.
+    private int _moves;
+    private int _movesSaving;
 
     public MainViewModel()
     {
@@ -74,9 +78,14 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             await App.StorageService.MigrateIfNeededAsync();
+            var moves = _moves;
+            var settled = _movesSaving == 0;
             var loadedNotes = await App.StorageService.LoadAllNotesAsync();
             System.Diagnostics.Debug.WriteLine($"LoadNotesAsync: loaded {loadedNotes.Count} notes.");
             ApplyLoadedNotes(loadedNotes);
+            // A note moved while this was loading: the order it read is already out of date.
+            if (settled && moves == _moves)
+                ApplyLoadedOrder(loadedNotes);
         }
         finally
         {
@@ -114,6 +123,21 @@ public partial class MainViewModel : ViewModelBase
             Notes.Remove(note);
             if (SelectedNote?.Id == note.Id)
                 SelectedNote = null;
+        }
+    }
+
+    private void ApplyLoadedOrder(IReadOnlyList<Note> loadedNotes)
+    {
+        var position = 0;
+        foreach (var loaded in loadedNotes)
+        {
+            for (var i = position; i < Notes.Count; i++)
+            {
+                if (Notes[i].Id != loaded.Id) continue;
+                if (i != position) Notes.Move(i, position);
+                position++;
+                break;
+            }
         }
     }
 
@@ -276,7 +300,6 @@ public partial class MainViewModel : ViewModelBase
             System.Diagnostics.Debug.WriteLine($"[Save] Debounce start {note.Id} '{note.Title}'");
             await Task.Delay(DebounceDelay, cts.Token);
             await App.StorageService.SaveNoteAsync(note);
-            await SaveManifestAsync();
             System.Diagnostics.Debug.WriteLine($"[Save] Debounce done {note.Id} '{note.Title}'");
         }
         catch (TaskCanceledException) { }
@@ -301,7 +324,6 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     private async Task SaveManifestAsync()
     {
-        if (_isLoading) return;
         var ids = Notes.Select(n => n.Id).ToList();
         await App.StorageService.SaveManifestAsync(ids);
     }
@@ -436,7 +458,6 @@ public partial class MainViewModel : ViewModelBase
             UnsubscribeNote(note);
             Notes.Remove(note);
             await App.StorageService.DeleteNoteFileAsync(note.Id);
-            await SaveManifestAsync();
         }
     }
 
@@ -573,7 +594,6 @@ public partial class MainViewModel : ViewModelBase
         if (note == null) return;
         CancelPendingSave(noteId);
         await App.StorageService.SaveNoteAsync(note);
-        await SaveManifestAsync();
     }
 
     public async Task FlushAllPendingSavesAsync()
@@ -596,8 +616,25 @@ public partial class MainViewModel : ViewModelBase
             if (note != null)
                 await App.StorageService.SaveNoteAsync(note);
         }
+    }
 
-        await SaveManifestAsync();
+    /// <summary>Moves a note to another place in the list, here and on the other devices.</summary>
+    public async Task MoveNoteAsync(Note note, int newIndex)
+    {
+        var index = Notes.IndexOf(note);
+        if (index < 0 || newIndex < 0 || newIndex >= Notes.Count || newIndex == index) return;
+
+        Notes.Move(index, newIndex);
+        _moves++;
+        _movesSaving++;
+        try
+        {
+            await SaveManifestAsync();
+        }
+        finally
+        {
+            _movesSaving--;
+        }
     }
 }
 

@@ -71,7 +71,7 @@
 
   <Grid>
     <Grid x:Name="EditorGrid"
-          RowDefinitions="Auto,Auto,*,Auto"
+          RowDefinitions="Auto,Auto,*,Auto,Auto"
           Focusable="True"
           PointerPressed="OnBackgroundPointerPressed"
           IsEnabled="{Binding IsEditable}">
@@ -483,8 +483,34 @@
       </ItemsControl>
     </ScrollViewer>
 
+    <!-- Clear completed, then Undo for a few seconds -->
+    <Grid Grid.Row="3" ColumnDefinitions="*,Auto" Margin="16,0,16,2" IsVisible="{Binding ShowClearBar}">
+      <TextBlock Text="{Binding ClearBarText}"
+                 FontSize="12"
+                 Foreground="#CC222222"
+                 VerticalAlignment="Center"/>
+      <Button Grid.Column="1"
+              Content="Clear completed"
+              Command="{Binding ClearCompletedCommand}"
+              IsVisible="{Binding !CanUndoClear}"
+              FontSize="12"
+              Padding="8,3"
+              CornerRadius="3"
+              Background="#1A000000"
+              Foreground="#FF222222"/>
+      <Button Grid.Column="1"
+              Content="Undo"
+              Command="{Binding UndoClearCommand}"
+              IsVisible="{Binding CanUndoClear}"
+              FontSize="12"
+              Padding="8,3"
+              CornerRadius="3"
+              Background="#1A000000"
+              Foreground="#FF222222"/>
+    </Grid>
+
     <!-- Input Area -->
-    <Border Grid.Row="3" 
+    <Border Grid.Row="4" 
             Background="#33000000" 
             Padding="10"
             CornerRadius="0,0,5,5"

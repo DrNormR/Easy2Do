@@ -23,6 +23,7 @@ public partial class NoteWindow : Window
         InitializeComponent();
         Opened += OnWindowOpened;
         Closing += OnWindowClosing;
+        Closed += (_, _) => (DataContext as NoteViewModel)?.Detach();
     }
 
     private void OnWindowOpened(object? sender, EventArgs e)
