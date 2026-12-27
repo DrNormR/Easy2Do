@@ -46,6 +46,8 @@ public partial class MainViewModel : ViewModelBase
 
     private bool _isLoading;
     private readonly Dictionary<Guid, CancellationTokenSource> _saveCtsMap = new();
+    // New notes on screen whose first save is still running, so a reload can't find them yet.
+    private readonly HashSet<Guid> _creating = new();
     private static readonly TimeSpan DebounceDelay = TimeSpan.FromMilliseconds(1200);
 
     public MainViewModel()
@@ -94,7 +96,10 @@ public partial class MainViewModel : ViewModelBase
 
             if (existingById.TryGetValue(note.Id, out var existing))
             {
-                UpdateExistingNote(existing, note);
+                // Every edit moves ModifiedDate, so the same or a later date on screen means there
+                // is nothing newer to show, and edits not saved yet must not be overwritten.
+                if (note.ModifiedDate.ToUniversalTime() > existing.ModifiedDate.ToUniversalTime())
+                    UpdateExistingNote(existing, note);
                 continue;
             }
 
@@ -102,7 +107,7 @@ public partial class MainViewModel : ViewModelBase
             Notes.Add(note);
         }
 
-        var toRemove = Notes.Where(n => !loadedIds.Contains(n.Id)).ToList();
+        var toRemove = Notes.Where(n => !loadedIds.Contains(n.Id) && !_creating.Contains(n.Id)).ToList();
         foreach (var note in toRemove)
         {
             UnsubscribeNote(note);
@@ -140,11 +145,9 @@ public partial class MainViewModel : ViewModelBase
         var existingItems = target.Items.ToList();
         var existingById = existingItems.ToDictionary(i => i.Id, i => i);
         var desired = new List<TodoItem>();
-        var incomingIds = new HashSet<Guid>();
 
         foreach (var incomingItem in incoming.Items)
         {
-            incomingIds.Add(incomingItem.Id);
             if (existingById.TryGetValue(incomingItem.Id, out var existing))
             {
                 existing.Text = incomingItem.Text;
@@ -166,14 +169,12 @@ public partial class MainViewModel : ViewModelBase
             }
         }
 
-        // Preserve local-only items that are not present in the incoming snapshot.
-        // This prevents freshly added local items from being dropped during a remote refresh
-        // before they have been observed remotely.
-        foreach (var localItem in existingItems)
-        {
-            if (!incomingIds.Contains(localItem.Id))
-                desired.Add(localItem);
-        }
+        // The note's collection handler is off during a reload, so track the items here: one that
+        // arrives untracked would never have its edits saved.
+        foreach (var item in existingItems.Except(desired))
+            item.PropertyChanged -= OnItemPropertyChanged;
+        foreach (var item in desired.Except(existingItems))
+            item.PropertyChanged += OnItemPropertyChanged;
 
         target.Items.Clear();
         foreach (var item in desired)
@@ -204,7 +205,8 @@ public partial class MainViewModel : ViewModelBase
 
     private void OnNotePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(Note.ModifiedDate)) return;
+        // IsReloading changes when a reload ends; counting that as an edit would date the note "now".
+        if (e.PropertyName is nameof(Note.ModifiedDate) or nameof(Note.IsReloading)) return;
         if (sender is Note note)
         {
             if (note.IsReloading) return;
@@ -329,7 +331,7 @@ public partial class MainViewModel : ViewModelBase
         });
     }
 
-    private async Task ReloadNoteFromDiskAsync(Guid id)
+    public async Task ReloadNoteFromDiskAsync(Guid id)
     {
         CancelPendingSave(id);
         var freshNote = await App.StorageService.LoadNoteAsync(id);
@@ -359,6 +361,7 @@ public partial class MainViewModel : ViewModelBase
             old.WindowY = freshNote.WindowY;
             old.WindowWidth = freshNote.WindowWidth;
             old.WindowHeight = freshNote.WindowHeight;
+            old.IsPinned = freshNote.IsPinned;
 
             // Replace items
             foreach (var item in old.Items)
@@ -418,11 +421,7 @@ public partial class MainViewModel : ViewModelBase
             Color = NoteColors[_random.Next(NoteColors.Length)]
         };
 
-        SubscribeNote(newNote);
-        Notes.Add(newNote);
-        newNote.ModifiedDate = DateTime.Now;
-        await App.StorageService.SaveNoteAsync(newNote);
-        await SaveManifestAsync();
+        await AddAndSaveNoteAsync(newNote);
         OpenNote(newNote);
     }
 
@@ -464,11 +463,35 @@ public partial class MainViewModel : ViewModelBase
             });
         }
 
-        SubscribeNote(dup);
-        Notes.Add(dup);
-        dup.ModifiedDate = DateTime.Now;
-        await App.StorageService.SaveNoteAsync(dup);
+        await AddAndSaveNoteAsync(dup);
+    }
+
+    private async Task AddAndSaveNoteAsync(Note note)
+    {
+        _creating.Add(note.Id);
+        try
+        {
+            SubscribeNote(note);
+            Notes.Add(note);
+            note.ModifiedDate = DateTime.Now;
+            await App.StorageService.SaveNoteAsync(note);
+        }
+        finally
+        {
+            _creating.Remove(note.Id);
+        }
         await SaveManifestAsync();
+    }
+
+    /// <summary>Restores one of this app's backup files and shows it. Throws if the file isn't one.</summary>
+    public async Task<Note> RestoreBackupAsync(string backupFilePath)
+    {
+        // So an edit waiting to be saved can't land on top of the restored version.
+        await FlushAllPendingSavesAsync();
+        var restored = await App.StorageService.RestoreBackupAsync(backupFilePath);
+        await LoadNotesAsync();
+        await SaveManifestAsync();
+        return restored;
     }
 
     [RelayCommand]

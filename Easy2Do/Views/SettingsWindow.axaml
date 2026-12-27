@@ -70,6 +70,11 @@
                     CornerRadius="5"/>
           </StackPanel>
           
+          <TextBlock Text="{Binding RestoreStatus}"
+                     IsVisible="{Binding RestoreStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                     FontSize="12"
+                     TextWrapping="Wrap"/>
+
           <TextBlock Text="Note: Changing the storage location will not move existing notes."
                      FontSize="11"
                      Foreground="#FFFF6600"

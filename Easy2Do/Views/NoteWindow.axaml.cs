@@ -64,7 +64,6 @@ public partial class NoteWindow : Window
             note.WindowY = Position.Y;
             note.WindowWidth = Width;
             note.WindowHeight = Height;
-            note.ModifiedDate = DateTime.Now;
         }
 
     }

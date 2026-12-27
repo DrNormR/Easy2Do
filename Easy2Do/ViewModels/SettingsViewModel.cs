@@ -17,6 +17,9 @@ public partial class SettingsViewModel : ViewModelBase
     private string _storageLocation = string.Empty;
 
     [ObservableProperty]
+    private string _restoreStatus = string.Empty;
+
+    [ObservableProperty]
     private bool _syncEnabled;
 
     [ObservableProperty]
@@ -148,53 +151,26 @@ public partial class SettingsViewModel : ViewModelBase
 
     private async Task RestoreBackup()
     {
-        System.Diagnostics.Debug.WriteLine("RestoreBackup method called");
-        if (App.MainWindow != null)
+        if (App.MainWindow is null || App.MainViewModel is not { } mainVm) return;
+
+        try
         {
-            var topLevel = Avalonia.Controls.TopLevel.GetTopLevel(App.MainWindow);
-            if (topLevel != null)
+            var storage = App.MainWindow.StorageProvider;
+            var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                System.Diagnostics.Debug.WriteLine("Opening file picker for backup file...");
-                var files = await topLevel.StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions
-                {
-                    Title = "Select Backup File",
-                    AllowMultiple = false,
-                    FileTypeFilter = new[]
-                    {
-                        new Avalonia.Platform.Storage.FilePickerFileType("Backup Files")
-                        {
-                            Patterns = new[] { "*.bak", "*.json" }
-                        }
-                    }
-                });
-                System.Diagnostics.Debug.WriteLine($"File picker returned {files.Count} files.");
-                if (files.Count > 0)
-                {
-                    var selectedPath = files[0].Path.LocalPath;
-                    System.Diagnostics.Debug.WriteLine($"Selected backup file: {selectedPath}");
-                    await App.BackupService.RestoreBackupAsync(selectedPath);
-                    System.Diagnostics.Debug.WriteLine("Called RestoreBackupAsync on BackupService.");
-                    // Reload notes in main view
-                    if (App.MainWindow?.DataContext is Easy2Do.ViewModels.MainViewModel mainVm)
-                    {
-                        System.Diagnostics.Debug.WriteLine("Reloading notes in MainViewModel...");
-                        await mainVm.LoadNotesAsync();
-                        System.Diagnostics.Debug.WriteLine("Notes reloaded.");
-                    }
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine("No backup file selected.");
-                }
-            }
-            else
-            {
-                System.Diagnostics.Debug.WriteLine("TopLevel is null.");
-            }
+                Title = "Select Backup File",
+                AllowMultiple = false,
+                SuggestedStartLocation = await storage.TryGetFolderFromPathAsync(App.BackupService.GetBackupsDirectory()),
+                FileTypeFilter = new[] { new FilePickerFileType("Backup Files") { Patterns = new[] { "*.json" } } }
+            });
+            if (files.Count == 0) return;
+
+            var note = await mainVm.RestoreBackupAsync(files[0].Path.LocalPath);
+            RestoreStatus = $"Restored \"{note.Title}\".";
         }
-        else
+        catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine("App.MainWindow is null.");
+            RestoreStatus = $"Couldn't restore: {ex.Message}";
         }
     }
 }

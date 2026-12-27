@@ -770,21 +770,29 @@ ON CONFLICT(id) DO NOTHING;";
         transaction.Commit();
     }
 
-    public async Task RestoreBackupAsync(string backupFilePath)
+    /// <summary>
+    /// Puts a backed-up note back, dated now so it counts as the newest version on every device.
+    /// Throws if the file isn't a note backup.
+    /// </summary>
+    public async Task<Note> RestoreBackupAsync(string backupFilePath)
     {
-        try
-        {
-            var noteJson = await File.ReadAllTextAsync(backupFilePath);
-            var note = JsonSerializer.Deserialize<Note>(noteJson, JsonOptions);
-            if (note == null) return;
+        var json = await File.ReadAllTextAsync(backupFilePath);
 
-            NormalizeItems(note);
-            await SaveNoteAsync(note);
-        }
-        catch (Exception ex)
+        // A missing Id would silently become a new empty note, so check for it first.
+        using (var document = JsonDocument.Parse(json))
         {
-            Console.WriteLine($"Restore error: {ex.Message}");
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty(nameof(Note.Id), out var id)
+                || !id.TryGetGuid(out _)
+                || !document.RootElement.TryGetProperty(nameof(Note.Items), out _))
+                throw new InvalidDataException("This file isn't an Easy2Do note backup.");
         }
+
+        var note = JsonSerializer.Deserialize<Note>(json, JsonOptions)
+                   ?? throw new InvalidDataException("This file isn't an Easy2Do note backup.");
+        note.ModifiedDate = DateTime.Now;
+        await SaveNoteAsync(note);
+        return note;
     }
 
     private static bool NormalizeItems(Note note)

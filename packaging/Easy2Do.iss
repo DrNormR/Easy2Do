@@ -4,7 +4,7 @@
 ;   3. ISCC.exe packaging/Easy2Do.iss
 ; The installer is written to publish/.
 
-#define AppVersion "2.4"
+#define AppVersion "2.5"
 #define AppExe "Easy2Do.Desktop.exe"
 
 [Setup]
